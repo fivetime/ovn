@@ -465,6 +465,25 @@ create_nb_lsp(struct ic_context *ctx,
               const struct icsbrec_port_binding *isb_pb,
               const struct nbrec_logical_switch *ls)
 {
+    /* The NB Logical_Switch_Port name is unique across the whole NB, but a
+     * remote AZ may bind a port whose name is already used here, e.g. by a
+     * local port with the same name on this transit switch or by a port of
+     * an unrelated logical switch.  Inserting it would violate the name
+     * index, abort the whole NB transaction and retry it forever, so skip the
+     * remote port instead. */
+    const struct nbrec_logical_switch_port *existing =
+        get_lsp_by_ts_port_name(ctx, isb_pb->logical_port);
+    if (existing) {
+        static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(1, 5);
+        VLOG_WARN_RL(&rl, "Port %s of transit switch %s in availability "
+                     "zone %s conflicts with an existing logical switch "
+                     "port with the same name, skipping it.",
+                     isb_pb->logical_port, isb_pb->transit_switch,
+                     isb_pb->availability_zone
+                     ? isb_pb->availability_zone->name : "<unknown>");
+        return;
+    }
+
     const struct nbrec_logical_switch_port *lsp =
         nbrec_logical_switch_port_insert(ctx->ovnnb_txn);
     nbrec_logical_switch_port_set_name(lsp, isb_pb->logical_port);
@@ -521,11 +540,45 @@ find_transit_router_by_name(struct ic_context *ctx, const char *name)
 }
 
 static const struct icsbrec_port_binding *
-create_isb_pb(struct ovsdb_idl_txn *isb_txn, const char *logical_port,
+find_isb_pb_by_name(struct ic_context *ctx, const char *logical_port)
+{
+    const struct icsbrec_port_binding *key =
+        icsbrec_port_binding_index_init_row(
+            ctx->icsbrec_port_binding_by_name);
+    icsbrec_port_binding_index_set_logical_port(key, logical_port);
+    const struct icsbrec_port_binding *isb_pb =
+        icsbrec_port_binding_index_find(ctx->icsbrec_port_binding_by_name,
+                                        key);
+    icsbrec_port_binding_index_destroy_row(key);
+    return isb_pb;
+}
+
+static const struct icsbrec_port_binding *
+create_isb_pb(struct ic_context *ctx, struct ovsdb_idl_txn *isb_txn,
+              const char *logical_port,
               const struct icsbrec_availability_zone *az, const char *ts_name,
               const struct uuid *nb_ic_uuid, const char *type,
               struct hmap *pb_tnlids)
 {
+    /* The IC-SB Port_Binding logical_port is unique across all AZs and
+     * transit switches/routers.  If another AZ (or another transit
+     * switch/router) already binds a port with this name, inserting would
+     * violate the index, abort the whole IC-SB transaction and retry it
+     * forever, so leave this port unbound instead. */
+    const struct icsbrec_port_binding *existing =
+        find_isb_pb_by_name(ctx, logical_port);
+    if (existing) {
+        static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(1, 5);
+        VLOG_WARN_RL(&rl, "Port %s of %s in availability zone %s conflicts "
+                     "with a port with the same name of %s in availability "
+                     "zone %s, not binding it.",
+                     logical_port, ts_name, az->name,
+                     existing->transit_switch,
+                     existing->availability_zone
+                     ? existing->availability_zone->name : "<unknown>");
+        return NULL;
+    }
+
     uint32_t pb_tnl_key = allocate_port_key(pb_tnlids);
     if (!pb_tnl_key) {
         return NULL;
@@ -720,7 +773,7 @@ port_binding_sync_ts(struct ic_context *ctx,
             if (ctx->ovnisb_txn && is_az_leader(ctx->ovnisb_txn)) {
                 if (!isb_pb) {
                     isb_pb = create_isb_pb(
-                        ctx->ovnisb_txn, tsp->name, runned_az,
+                        ctx, ctx->ovnisb_txn, tsp->name, runned_az,
                         ts->name, &ts->header_.uuid, "transit-switch-port",
                         &pb_tnlids);
                 }
@@ -730,8 +783,8 @@ port_binding_sync_ts(struct ic_context *ctx,
             /* Create ISB port_binding as its chassis is local. */
             isb_pb = shash_find_and_delete(&local_pbs, tsp->name);
             if (!isb_pb) {
-                isb_pb = create_isb_pb(ctx->ovnisb_unlocked_txn, tsp->name,
-                                       runned_az,
+                isb_pb = create_isb_pb(ctx, ctx->ovnisb_unlocked_txn,
+                                       tsp->name, runned_az,
                                        ts->name, &ts->header_.uuid,
                                        "transit-switch-port", &pb_tnlids);
             }
@@ -773,9 +826,12 @@ port_binding_sync_ts(struct ic_context *ctx,
             isb_pb = shash_find_and_delete(&local_pbs, lsp->name);
             if (!isb_pb) {
                 isb_pb = create_isb_pb(
-                    ctx->ovnisb_unlocked_txn, sb_pb->logical_port,
+                    ctx, ctx->ovnisb_unlocked_txn, sb_pb->logical_port,
                     runned_az, ts->name, &ts->header_.uuid,
                     "transit-switch-port", &pb_tnlids);
+                if (!isb_pb) {
+                    continue;
+                }
                 sync_ts_isb_pb(ctx, sb_pb, isb_pb);
             } else {
                 sync_local_port(ctx, isb_pb, sb_pb, lsp);
@@ -899,7 +955,7 @@ port_binding_sync_tr(struct ic_context *ctx,
 
             if (ctx->ovnisb_txn && is_az_leader(ctx->ovnisb_txn)) {
                 if (!isb_pb) {
-                    isb_pb = create_isb_pb(ctx->ovnisb_txn, trp->name,
+                    isb_pb = create_isb_pb(ctx, ctx->ovnisb_txn, trp->name,
                                            runned_az,
                                            tr->name, &tr->header_.uuid,
                                            "transit-router-port",
@@ -912,8 +968,8 @@ port_binding_sync_tr(struct ic_context *ctx,
         } else {
             isb_pb = shash_find_and_delete(&local_pbs, trp->name);
             if (!isb_pb) {
-                isb_pb = create_isb_pb(ctx->ovnisb_unlocked_txn, trp->name,
-                                       runned_az,
+                isb_pb = create_isb_pb(ctx, ctx->ovnisb_unlocked_txn,
+                                       trp->name, runned_az,
                                        tr->name, &tr->header_.uuid,
                                        "transit-router-port", &pb_tnlids);
             }
@@ -1186,9 +1242,9 @@ struct ed_type_port_binding {
 };
 
 enum engine_node_state
-en_port_binding_run(struct engine_node *node, void *data OVS_UNUSED)
+en_port_binding_run(const struct engine_context *eng_ctx,
+                    struct engine_node *node, void *data OVS_UNUSED)
 {
-    const struct engine_context *eng_ctx = engine_get_context();
     struct ic_context *ctx = eng_ctx->client_ctx;
     const struct ed_type_az *az = engine_get_input_data("az", node);
 
@@ -1208,9 +1264,9 @@ en_port_binding_run(struct engine_node *node, void *data OVS_UNUSED)
  * '*runned_az' to the AZ resolved by the upstream en_az node. */
 static struct ic_context *
 port_binding_handler_ctx(struct engine_node *node,
-                         const struct icsbrec_availability_zone **runned_az)
+                         const struct icsbrec_availability_zone **runned_az,
+                         struct ic_context *ctx)
 {
-    struct ic_context *ctx = engine_get_context()->client_ctx;
     const struct ed_type_az *az = engine_get_input_data("az", node);
     *runned_az = az->runned_az;
     return az->runned_az ? ctx : NULL;
@@ -1273,11 +1329,12 @@ port_binding_scope_finish(struct ic_context *ctx,
  * collected under the old one would leak) and falls back to a full
  * recompute. */
 enum engine_input_handler_result
-port_binding_icnb_transit_switch_handler(struct engine_node *node,
-                                         void *data)
+port_binding_icnb_transit_switch_handler(const struct engine_context *eng_ctx,
+                                         struct engine_node *node, void *data)
 {
     const struct icsbrec_availability_zone *runned_az;
-    struct ic_context *ctx = port_binding_handler_ctx(node, &runned_az);
+    struct ic_context *ctx = port_binding_handler_ctx(
+        node, &runned_az, eng_ctx->client_ctx);
     if (!ctx) {
         return EN_HANDLED_UNCHANGED;
     }
@@ -1311,11 +1368,12 @@ port_binding_icnb_transit_switch_handler(struct engine_node *node,
 /* IC-NB Transit_Router: analogous to the transit-switch handler, including
  * the full-recompute fallback on a rename. */
 enum engine_input_handler_result
-port_binding_icnb_transit_router_handler(struct engine_node *node,
-                                         void *data)
+port_binding_icnb_transit_router_handler(const struct engine_context *eng_ctx,
+                                         struct engine_node *node, void *data)
 {
     const struct icsbrec_availability_zone *runned_az;
-    struct ic_context *ctx = port_binding_handler_ctx(node, &runned_az);
+    struct ic_context *ctx = port_binding_handler_ctx(
+        node, &runned_az, eng_ctx->client_ctx);
     if (!ctx) {
         return EN_HANDLED_UNCHANGED;
     }
@@ -1353,11 +1411,13 @@ port_binding_icnb_transit_router_handler(struct engine_node *node,
  * twice in one iteration and double-delete rows, so new/deleted ports are
  * skipped. */
 enum engine_input_handler_result
-port_binding_icnb_transit_router_port_handler(struct engine_node *node,
-                                              void *data)
+port_binding_icnb_transit_router_port_handler(
+    const struct engine_context *eng_ctx,
+    struct engine_node *node, void *data)
 {
     const struct icsbrec_availability_zone *runned_az;
-    struct ic_context *ctx = port_binding_handler_ctx(node, &runned_az);
+    struct ic_context *ctx = port_binding_handler_ctx(
+        node, &runned_az, eng_ctx->client_ctx);
     if (!ctx) {
         return EN_HANDLED_UNCHANGED;
     }
@@ -1396,11 +1456,13 @@ port_binding_icnb_transit_router_port_handler(struct engine_node *node,
  * reconcile the same switch twice in one iteration and double-delete rows, so
  * new/deleted ports are skipped. */
 enum engine_input_handler_result
-port_binding_icnb_transit_switch_port_handler(struct engine_node *node,
-                                              void *data)
+port_binding_icnb_transit_switch_port_handler(
+    const struct engine_context *eng_ctx,
+    struct engine_node *node, void *data)
 {
     const struct icsbrec_availability_zone *runned_az;
-    struct ic_context *ctx = port_binding_handler_ctx(node, &runned_az);
+    struct ic_context *ctx = port_binding_handler_ctx(
+        node, &runned_az, eng_ctx->client_ctx);
     if (!ctx) {
         return EN_HANDLED_UNCHANGED;
     }
@@ -1459,11 +1521,12 @@ port_binding_icnb_transit_switch_port_handler(struct engine_node *node,
  * idempotent (guarded by value comparisons), so they converge without a
  * feedback loop. */
 enum engine_input_handler_result
-port_binding_icsb_port_binding_handler(struct engine_node *node,
-                                       void *data)
+port_binding_icsb_port_binding_handler(const struct engine_context *eng_ctx,
+                                       struct engine_node *node, void *data)
 {
     const struct icsbrec_availability_zone *runned_az;
-    struct ic_context *ctx = port_binding_handler_ctx(node, &runned_az);
+    struct ic_context *ctx = port_binding_handler_ctx(
+        node, &runned_az, eng_ctx->client_ctx);
     if (!ctx) {
         return EN_HANDLED_UNCHANGED;
     }
@@ -1492,11 +1555,12 @@ port_binding_icsb_port_binding_handler(struct engine_node *node,
  * are read by the sync.  A change to such a mirror (its ports, name, or its
  * deletion) reconciles the transit switch; tenant switches are irrelevant. */
 enum engine_input_handler_result
-port_binding_nb_logical_switch_handler(struct engine_node *node,
-                                       void *data)
+port_binding_nb_logical_switch_handler(const struct engine_context *eng_ctx,
+                                       struct engine_node *node, void *data)
 {
     const struct icsbrec_availability_zone *runned_az;
-    struct ic_context *ctx = port_binding_handler_ctx(node, &runned_az);
+    struct ic_context *ctx = port_binding_handler_ctx(
+        node, &runned_az, eng_ctx->client_ctx);
     if (!ctx) {
         return EN_HANDLED_UNCHANGED;
     }
@@ -1523,11 +1587,13 @@ port_binding_nb_logical_switch_handler(struct engine_node *node,
  * reconciles its transit switch.  Port creation/deletion changes the mirror's
  * 'ports' column and is handled by the NB logical_switch handler. */
 enum engine_input_handler_result
-port_binding_nb_logical_switch_port_handler(struct engine_node *node,
-                                            void *data)
+port_binding_nb_logical_switch_port_handler(
+    const struct engine_context *eng_ctx,
+    struct engine_node *node, void *data)
 {
     const struct icsbrec_availability_zone *runned_az;
-    struct ic_context *ctx = port_binding_handler_ctx(node, &runned_az);
+    struct ic_context *ctx = port_binding_handler_ctx(
+        node, &runned_az, eng_ctx->client_ctx);
     if (!ctx) {
         return EN_HANDLED_UNCHANGED;
     }
@@ -1558,11 +1624,12 @@ port_binding_nb_logical_switch_port_handler(struct engine_node *node,
 /* NB Logical_Router: only transit-router mirrors (options:interconn-tr) are
  * read by the sync. */
 enum engine_input_handler_result
-port_binding_nb_logical_router_handler(struct engine_node *node,
-                                       void *data)
+port_binding_nb_logical_router_handler(const struct engine_context *eng_ctx,
+                                       struct engine_node *node, void *data)
 {
     const struct icsbrec_availability_zone *runned_az;
-    struct ic_context *ctx = port_binding_handler_ctx(node, &runned_az);
+    struct ic_context *ctx = port_binding_handler_ctx(
+        node, &runned_az, eng_ctx->client_ctx);
     if (!ctx) {
         return EN_HANDLED_UNCHANGED;
     }
@@ -1589,11 +1656,13 @@ port_binding_nb_logical_router_handler(struct engine_node *node,
  * reconciles its transit router.  Port creation/deletion changes the mirror's
  * 'ports' column and is handled by the NB logical_router handler. */
 enum engine_input_handler_result
-port_binding_nb_logical_router_port_handler(struct engine_node *node,
-                                            void *data)
+port_binding_nb_logical_router_port_handler(
+    const struct engine_context *eng_ctx,
+    struct engine_node *node, void *data)
 {
     const struct icsbrec_availability_zone *runned_az;
-    struct ic_context *ctx = port_binding_handler_ctx(node, &runned_az);
+    struct ic_context *ctx = port_binding_handler_ctx(
+        node, &runned_az, eng_ctx->client_ctx);
     if (!ctx) {
         return EN_HANDLED_UNCHANGED;
     }
@@ -1627,11 +1696,12 @@ port_binding_nb_logical_router_port_handler(struct engine_node *node,
  * switch via the name map; SB bindings of no IC port are irrelevant.  Transit-
  * router syncs do not read SB port bindings. */
 enum engine_input_handler_result
-port_binding_sb_port_binding_handler(struct engine_node *node,
-                                     void *data)
+port_binding_sb_port_binding_handler(const struct engine_context *eng_ctx,
+                                     struct engine_node *node, void *data)
 {
     const struct icsbrec_availability_zone *runned_az;
-    struct ic_context *ctx = port_binding_handler_ctx(node, &runned_az);
+    struct ic_context *ctx = port_binding_handler_ctx(
+        node, &runned_az, eng_ctx->client_ctx);
     if (!ctx) {
         return EN_HANDLED_UNCHANGED;
     }
@@ -1669,8 +1739,9 @@ port_binding_sb_port_binding_handler(struct engine_node *node,
  * other_config change, and ignore the rest instead of forcing a full
  * recompute on every chassis update. */
 enum engine_input_handler_result
-port_binding_sb_chassis_handler(struct engine_node *node,
-                                void *data OVS_UNUSED)
+port_binding_sb_chassis_handler(
+    const struct engine_context *eng_ctx OVS_UNUSED,
+    struct engine_node *node, void *data OVS_UNUSED)
 {
     const struct ed_type_az *az = engine_get_input_data("az", node);
     if (!az->runned_az) {

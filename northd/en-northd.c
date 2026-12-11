@@ -1,4 +1,4 @@
-    /*
+/*
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at:
@@ -31,6 +31,8 @@
 #include "northd.h"
 #include "lib/util.h"
 #include "openvswitch/vlog.h"
+#include "en-datapath-logical-router.h"
+#include "en-route-policies.h"
 
 VLOG_DEFINE_THIS_MODULE(en_northd);
 COVERAGE_DEFINE(northd_run);
@@ -136,10 +138,9 @@ northd_get_input_data(struct engine_node *node,
 }
 
 enum engine_node_state
-en_northd_run(struct engine_node *node, void *data)
+en_northd_run(const struct engine_context *eng_ctx,
+              struct engine_node *node, void *data)
 {
-    const struct engine_context *eng_ctx = engine_get_context();
-
     struct northd_input input_data;
 
     northd_destroy(data);
@@ -153,10 +154,9 @@ en_northd_run(struct engine_node *node, void *data)
 }
 
 enum engine_input_handler_result
-northd_nb_logical_switch_handler(struct engine_node *node,
-                                 void *data)
+northd_nb_logical_switch_handler(const struct engine_context *eng_ctx,
+                                 struct engine_node *node, void *data)
 {
-    const struct engine_context *eng_ctx = engine_get_context();
     struct northd_data *nd = data;
 
     struct northd_input input_data;
@@ -176,8 +176,8 @@ northd_nb_logical_switch_handler(struct engine_node *node,
 }
 
 enum engine_input_handler_result
-northd_sb_port_binding_handler(struct engine_node *node,
-                               void *data)
+northd_sb_port_binding_handler(const struct engine_context *eng_ctx OVS_UNUSED,
+                               struct engine_node *node, void *data)
 {
     struct northd_data *nd = data;
 
@@ -194,8 +194,9 @@ northd_sb_port_binding_handler(struct engine_node *node,
 }
 
 enum engine_input_handler_result
-northd_nb_logical_router_handler(struct engine_node *node,
-                                 void *data)
+northd_nb_logical_router_handler(
+    const struct engine_context *eng_ctx OVS_UNUSED,
+    struct engine_node *node, void *data)
 {
     struct northd_data *nd = data;
     struct northd_input input_data;
@@ -216,7 +217,8 @@ northd_nb_logical_router_handler(struct engine_node *node,
 }
 
 enum engine_input_handler_result
-northd_lb_data_handler(struct engine_node *node, void *data)
+northd_lb_data_handler(const struct engine_context *eng_ctx OVS_UNUSED,
+                       struct engine_node *node, void *data)
 {
     struct ed_type_lb_data *lb_data = engine_get_input_data("lb_data", node);
 
@@ -243,7 +245,8 @@ northd_lb_data_handler(struct engine_node *node, void *data)
 }
 
 enum engine_input_handler_result
-northd_global_config_handler(struct engine_node *node, void *data OVS_UNUSED)
+northd_global_config_handler(const struct engine_context *eng_ctx OVS_UNUSED,
+                             struct engine_node *node, void *data OVS_UNUSED)
 {
     struct ed_type_global_config *global_config =
         engine_get_input_data("global_config", node);
@@ -257,7 +260,8 @@ northd_global_config_handler(struct engine_node *node, void *data OVS_UNUSED)
 }
 
 enum engine_input_handler_result
-northd_nb_port_group_handler(struct engine_node *node, void *data)
+northd_nb_port_group_handler(const struct engine_context *eng_ctx OVS_UNUSED,
+                             struct engine_node *node, void *data)
 {
     struct northd_data *nd = data;
 
@@ -277,10 +281,9 @@ northd_nb_port_group_handler(struct engine_node *node, void *data)
     return EN_HANDLED_UNCHANGED;
 }
 
-
 enum engine_input_handler_result
-route_policies_northd_change_handler(struct engine_node *node,
-                                     void *data OVS_UNUSED)
+routes_northd_change_handler(const struct engine_context *eng_ctx OVS_UNUSED,
+                             struct engine_node *node, void *data OVS_UNUSED)
 {
     struct northd_data *northd_data = engine_get_input_data("northd", node);
     if (!northd_has_tracked_data(&northd_data->trk_data)) {
@@ -290,58 +293,6 @@ route_policies_northd_change_handler(struct engine_node *node,
     /* This node uses the below data from the en_northd engine node.
      * See (lr_stateful_get_input_data())
      *   1. northd_data->lr_datapaths
-     *   2. northd_data->lr_ports
-     *      This data gets updated when a logical router or logical router port
-     *      is created or deleted.
-     *      Northd engine node presently falls back to full recompute when
-     *      this happens and so does this node.
-     *      Note: When we add I-P to the created/deleted logical routers or
-     *      logical router ports, we need to revisit this handler.
-     *
-     *      This node also accesses the route policies of the logical router.
-     *      When these route policies get updated, en_northd engine recomputes
-     *      and so does this node.
-     *      Note: When we add I-P to handle route policies changes, we need
-     *      to revisit this handler.
-     */
-    return EN_HANDLED_UNCHANGED;
-}
-
-enum engine_node_state
-en_route_policies_run(struct engine_node *node, void *data)
-{
-    struct northd_data *northd_data = engine_get_input_data("northd", node);
-    struct bfd_data *bfd_data = engine_get_input_data("bfd", node);
-    struct route_policies_data *route_policies_data = data;
-
-    route_policies_destroy(data);
-    route_policies_init(data);
-
-    struct ovn_datapath *od;
-    HMAP_FOR_EACH (od, key_node, &northd_data->lr_datapaths.datapaths) {
-        build_route_policies(od, &northd_data->lr_ports,
-                             &bfd_data->bfd_connections,
-                             &route_policies_data->route_policies,
-                             &route_policies_data->bfd_active_connections,
-                             &route_policies_data->chain_ids);
-    }
-
-    return EN_UPDATED;
-}
-
-enum engine_input_handler_result
-routes_northd_change_handler(struct engine_node *node,
-                             void *data OVS_UNUSED)
-{
-    struct northd_data *northd_data = engine_get_input_data("northd", node);
-    if (!northd_has_tracked_data(&northd_data->trk_data)) {
-        return EN_UNHANDLED;
-    }
-
-    /* This node uses the below data from the en_northd engine node.
-     * See (lr_stateful_get_input_data())
-     *   1. northd_data->lr_datapaths
-     *   2. northd_data->lr_ports
      *      This data gets updated when a logical router or logical router port
      *      is created or deleted.
      *      Northd engine node presently falls back to full recompute when
@@ -389,16 +340,32 @@ static_route_lookup_parsed(struct routes_data *routes_data,
     return pr;
 }
 
+static bool
+static_route_bfd_is_updated(const struct nbrec_logical_router_static_route *sr)
+{
+    if (nbrec_logical_router_static_route_is_updated(sr,
+        NBREC_LOGICAL_ROUTER_STATIC_ROUTE_COL_BFD)) {
+        return true;
+    }
+
+    if (sr->bfd &&
+        nbrec_bfd_row_get_seqno(sr->bfd, OVSDB_IDL_CHANGE_MODIFY) > 0) {
+        return true;
+    }
+
+    return false;
+}
+
 enum engine_input_handler_result
-routes_static_route_change_handler(struct engine_node *node,
-                                   void *data)
+routes_static_route_change_handler(
+    const struct engine_context *eng_ctx OVS_UNUSED,
+    struct engine_node *node, void *data)
 {
     struct routes_data *routes_data = data;
     const struct nbrec_logical_router_static_route_table *
         nb_lr_static_route_table =
         EN_OVSDB_GET(engine_get_input("NB_logical_router_static_route", node));
     struct northd_data *northd_data = engine_get_input_data("northd", node);
-    struct bfd_data *bfd_data = engine_get_input_data("bfd", node);
     struct parsed_route *pr;
 
     routes_data->tracked = true;
@@ -415,8 +382,7 @@ routes_static_route_change_handler(struct engine_node *node,
                 od->nbr->static_routes[i];
 
             if (nbrec_logical_router_static_route_is_new(sr)) {
-                pr = parsed_routes_add_static(od, &northd_data->lr_ports, sr,
-                        &bfd_data->bfd_connections,
+                pr = parsed_routes_add_static(od, sr,
                         &routes_data->parsed_routes,
                         &routes_data->route_tables,
                         &routes_data->bfd_active_connections);
@@ -429,8 +395,7 @@ routes_static_route_change_handler(struct engine_node *node,
             }
 
             /* A BFD column change requires a full recompute. */
-            if (nbrec_logical_router_static_route_is_updated(sr,
-                    NBREC_LOGICAL_ROUTER_STATIC_ROUTE_COL_BFD)) {
+            if (static_route_bfd_is_updated(sr)) {
                 return EN_UNHANDLED;
             }
 
@@ -444,9 +409,7 @@ routes_static_route_change_handler(struct engine_node *node,
             }
             hmapx_add(&routes_data->trk_data.trk_deleted_parsed_route, pr);
             hmap_remove(&routes_data->parsed_routes, &pr->key_node);
-            pr = parsed_routes_add_static(od, &northd_data->lr_ports, sr,
-                    &bfd_data->bfd_connections,
-                    &routes_data->parsed_routes,
+            pr = parsed_routes_add_static(od, sr, &routes_data->parsed_routes,
                     &routes_data->route_tables,
                     &routes_data->bfd_active_connections);
             if (!pr) {
@@ -490,10 +453,10 @@ routes_static_route_change_handler(struct engine_node *node,
 }
 
 enum engine_node_state
-en_routes_run(struct engine_node *node, void *data)
+en_routes_run(const struct engine_context *eng_ctx OVS_UNUSED,
+              struct engine_node *node, void *data)
 {
     struct northd_data *northd_data = engine_get_input_data("northd", node);
-    struct bfd_data *bfd_data = engine_get_input_data("bfd", node);
     struct routes_data *routes_data = data;
 
     routes_destroy(data);
@@ -508,9 +471,7 @@ en_routes_run(struct engine_node *node, void *data)
                                route_table_name);
         }
 
-        build_parsed_routes(od, &northd_data->lr_ports,
-                            &bfd_data->bfd_connections,
-                            &routes_data->parsed_routes,
+        build_parsed_routes(od, &routes_data->parsed_routes,
                             &routes_data->route_tables,
                             &routes_data->bfd_active_connections);
     }
@@ -518,24 +479,9 @@ en_routes_run(struct engine_node *node, void *data)
     return EN_UPDATED;
 }
 
-enum engine_node_state
-en_bfd_run(struct engine_node *node, void *data)
-{
-    struct bfd_data *bfd_data = data;
-    const struct nbrec_bfd_table *nbrec_bfd_table =
-        EN_OVSDB_GET(engine_get_input("NB_bfd", node));
-    const struct sbrec_bfd_table *sbrec_bfd_table =
-        EN_OVSDB_GET(engine_get_input("SB_bfd", node));
-
-    bfd_destroy(data);
-    bfd_init(data);
-    build_bfd_map(nbrec_bfd_table, sbrec_bfd_table,
-                  &bfd_data->bfd_connections);
-    return EN_UPDATED;
-}
-
 enum engine_input_handler_result
-bfd_sync_northd_change_handler(struct engine_node *node, void *data OVS_UNUSED)
+bfd_sync_northd_change_handler(const struct engine_context *eng_ctx OVS_UNUSED,
+                               struct engine_node *node, void *data OVS_UNUSED)
 {
     struct northd_data *northd_data = engine_get_input_data("northd", node);
     if (!northd_has_tracked_data(&northd_data->trk_data)) {
@@ -555,8 +501,8 @@ bfd_sync_northd_change_handler(struct engine_node *node, void *data OVS_UNUSED)
 }
 
 enum engine_input_handler_result
-bfd_sync_routes_change_handler(struct engine_node *node,
-                               void *data OVS_UNUSED)
+bfd_sync_routes_change_handler(const struct engine_context *eng_ctx OVS_UNUSED,
+                               struct engine_node *node, void *data OVS_UNUSED)
 {
     struct routes_data *routes_data
         = engine_get_input_data("routes", node);
@@ -567,25 +513,45 @@ bfd_sync_routes_change_handler(struct engine_node *node,
 }
 
 enum engine_node_state
-en_bfd_sync_run(struct engine_node *node, void *data)
+en_bfd_sync_run(const struct engine_context *eng_ctx,
+                struct engine_node *node, void *data)
 {
     struct northd_data *northd_data = engine_get_input_data("northd", node);
-    const struct engine_context *eng_ctx = engine_get_context();
-    struct bfd_data *bfd_data = engine_get_input_data("bfd", node);
+
     struct route_policies_data *route_policies_data
         = engine_get_input_data("route_policies", node);
     struct routes_data *routes_data
         = engine_get_input_data("routes", node);
     const struct nbrec_bfd_table *nbrec_bfd_table =
         EN_OVSDB_GET(engine_get_input("NB_bfd", node));
+    const struct sbrec_bfd_table *sbrec_bfd_table =
+        EN_OVSDB_GET(engine_get_input("SB_bfd", node));
     struct bfd_sync_data *bfd_sync_data = data;
 
+    struct uuidset bfd_active_connections =
+        UUIDSET_INITIALIZER(&bfd_active_connections);
+    struct uuidset_node *uuid_node;
+    struct datapath_bfd_active_connections *dp_bfd;
+    SPARSE_ARRAY_FOR_EACH (&route_policies_data->dp_bfd_active_connections,
+                           dp_bfd) {
+        UUIDSET_FOR_EACH (uuid_node, &dp_bfd->active_connections) {
+            uuidset_insert(&bfd_active_connections, &uuid_node->uuid);
+        }
+    }
+    UUIDSET_FOR_EACH (uuid_node, &routes_data->bfd_active_connections) {
+        uuidset_insert(&bfd_active_connections, &uuid_node->uuid);
+    }
+
+    struct hmap bfd_connections = HMAP_INITIALIZER(&bfd_connections);
+    build_bfd_map(nbrec_bfd_table, sbrec_bfd_table, &bfd_connections,
+                  &bfd_active_connections);
+
     struct sset new_bfd_ports = SSET_INITIALIZER(&new_bfd_ports);
-    bfd_table_sync(eng_ctx->ovnsb_idl_txn, nbrec_bfd_table,
-                   &northd_data->lr_ports, &bfd_data->bfd_connections,
-                   &route_policies_data->bfd_active_connections,
-                   &routes_data->bfd_active_connections,
-                   &new_bfd_ports);
+    bfd_table_sync(eng_ctx->ovnsb_idl_txn, &northd_data->lr_ports,
+                   &bfd_connections, &new_bfd_ports);
+
+    bfd_destroy(&bfd_connections);
+    uuidset_destroy(&bfd_active_connections);
 
     enum engine_node_state new_state =
         sset_equals(&new_bfd_ports, &bfd_sync_data->bfd_ports)
@@ -597,7 +563,8 @@ en_bfd_sync_run(struct engine_node *node, void *data)
 }
 
 enum engine_node_state
-en_ic_learned_svc_monitors_run(struct engine_node *node, void *data_)
+en_ic_learned_svc_monitors_run(const struct engine_context *eng_ctx OVS_UNUSED,
+                               struct engine_node *node, void *data_)
 {
     struct ic_learned_svc_monitors_data *data = data_;
     struct ovsdb_idl_index *sbrec_service_monitor_by_learned_type =
@@ -627,32 +594,12 @@ void
 }
 
 void
-*en_route_policies_init(struct engine_node *node OVS_UNUSED,
-                        struct engine_arg *arg OVS_UNUSED)
-{
-    struct route_policies_data *data = xzalloc(sizeof *data);
-
-    route_policies_init(data);
-    return data;
-}
-
-void
 *en_routes_init(struct engine_node *node OVS_UNUSED,
                       struct engine_arg *arg OVS_UNUSED)
 {
     struct routes_data *data = xzalloc(sizeof *data);
 
     routes_init(data);
-    return data;
-}
-
-void
-*en_bfd_init(struct engine_node *node OVS_UNUSED,
-             struct engine_arg *arg OVS_UNUSED)
-{
-    struct bfd_data *data = xzalloc(sizeof *data);
-
-    bfd_init(data);
     return data;
 }
 
@@ -688,7 +635,8 @@ en_northd_clear_tracked_data(void *data_)
 }
 
 enum engine_input_handler_result
-northd_sb_fdb_change_handler(struct engine_node *node, void *data)
+northd_sb_fdb_change_handler(const struct engine_context *eng_ctx OVS_UNUSED,
+                             struct engine_node *node, void *data)
 {
     struct northd_data *nd = data;
     const struct sbrec_fdb_table *sbrec_fdb_table =
@@ -723,12 +671,6 @@ northd_sb_fdb_change_handler(struct engine_node *node, void *data)
 }
 
 void
-en_route_policies_cleanup(void *data)
-{
-    route_policies_destroy(data);
-}
-
-void
 en_routes_cleanup(void *data)
 {
     routes_destroy(data);
@@ -738,12 +680,6 @@ void
 en_routes_clear_tracked_data(void *data)
 {
     routes_clear_tracked(data);
-}
-
-void
-en_bfd_cleanup(void *data)
-{
-    bfd_destroy(data);
 }
 
 void

@@ -32,6 +32,7 @@
 #include "vec.h"
 #include "datapath-sync.h"
 #include "sparse-array.h"
+#include "uuidset.h"
 
 struct northd_input {
     /* Northbound table references */
@@ -210,15 +211,6 @@ struct northd_data {
     struct northd_tracked_data trk_data;
 };
 
-struct route_policy {
-    struct hmap_node key_node;
-    const struct nbrec_logical_router_policy *rule;
-    size_t n_valid_nexthops;
-    char **valid_nexthops;
-    uint32_t chain_id;
-    uint32_t jump_chain_id;
-};
-
 struct route_tracked_data {
     struct hmapx trk_crupdated_parsed_route;
     struct hmapx trk_deleted_parsed_route;
@@ -227,19 +219,9 @@ struct route_tracked_data {
 struct routes_data {
     struct hmap parsed_routes; /* Stores struct parsed_route. */
     struct simap route_tables;
-    struct hmap bfd_active_connections;
+    struct uuidset bfd_active_connections;
     struct route_tracked_data trk_data;
     bool tracked;
-};
-
-struct route_policies_data {
-    struct hmap route_policies;
-    struct hmap bfd_active_connections;
-    struct simap chain_ids;
-};
-
-struct bfd_data {
-    struct hmap bfd_connections;
 };
 
 struct bfd_sync_data {
@@ -283,7 +265,7 @@ struct lflow_input {
     const char *svc_monitor_mac;
     const struct sampling_app_table *sampling_apps;
     struct group_ecmp_route_data *route_data;
-    struct hmap *route_policies;
+    struct sparse_array *dp_route_policies;
     struct simap *route_tables;
     struct hmap *igmp_groups;
     struct lflow_ref *igmp_lflow_ref;
@@ -527,9 +509,9 @@ ls_has_localnet_port(const struct ovn_datapath *od)
 
 /* Logical switch ingress stages. */
 #define SWITCH_IN_PIPELINE_STAGES                                            \
-    PIPELINE_STAGE(SWITCH, IN,  CHECK_PORT_SEC, 0, "ls_in_check_port_sec")   \
-    PIPELINE_STAGE(SWITCH, IN,  APPLY_PORT_SEC, 1, "ls_in_apply_port_sec")   \
-    PIPELINE_STAGE(SWITCH, IN,  MIRROR,         2, "ls_in_mirror")        \
+    PIPELINE_STAGE(SWITCH, IN,  MIRROR,         0, "ls_in_mirror")           \
+    PIPELINE_STAGE(SWITCH, IN,  CHECK_PORT_SEC, 1, "ls_in_check_port_sec")   \
+    PIPELINE_STAGE(SWITCH, IN,  APPLY_PORT_SEC, 2, "ls_in_apply_port_sec")   \
     PIPELINE_STAGE(SWITCH, IN,  LOOKUP_FDB,     3, "ls_in_lookup_fdb")    \
     PIPELINE_STAGE(SWITCH, IN,  PUT_FDB,        4, "ls_in_put_fdb")       \
     PIPELINE_STAGE(SWITCH, IN,  PRE_ACL,        5, "ls_in_pre_acl")       \
@@ -579,15 +561,15 @@ ls_has_localnet_port(const struct ovn_datapath *od)
     PIPELINE_STAGE(SWITCH, OUT, ACL_EVAL,        6, "ls_out_acl_eval")       \
     PIPELINE_STAGE(SWITCH, OUT, ACL_SAMPLE,      7, "ls_out_acl_sample")     \
     PIPELINE_STAGE(SWITCH, OUT, ACL_ACTION,      8, "ls_out_acl_action")     \
-    PIPELINE_STAGE(SWITCH, OUT, MIRROR,          9, "ls_out_mirror")         \
-    PIPELINE_STAGE(SWITCH, OUT, QOS,            10, "ls_out_qos")            \
-    PIPELINE_STAGE(SWITCH, OUT, PRE_NF,         11,                          \
+    PIPELINE_STAGE(SWITCH, OUT, QOS,             9, "ls_out_qos")            \
+    PIPELINE_STAGE(SWITCH, OUT, PRE_NF,         10,                          \
                    "ls_out_pre_network_function")                            \
-    PIPELINE_STAGE(SWITCH, OUT, STATEFUL,       12, "ls_out_stateful")       \
-    PIPELINE_STAGE(SWITCH, OUT, NF,             13,                          \
+    PIPELINE_STAGE(SWITCH, OUT, STATEFUL,       11, "ls_out_stateful")       \
+    PIPELINE_STAGE(SWITCH, OUT, NF,             12,                          \
                    "ls_out_network_function")                                \
-    PIPELINE_STAGE(SWITCH, OUT, CHECK_PORT_SEC, 14, "ls_out_check_port_sec") \
-    PIPELINE_STAGE(SWITCH, OUT, APPLY_PORT_SEC, 15, "ls_out_apply_port_sec")
+    PIPELINE_STAGE(SWITCH, OUT, CHECK_PORT_SEC, 13, "ls_out_check_port_sec") \
+    PIPELINE_STAGE(SWITCH, OUT, APPLY_PORT_SEC, 14, "ls_out_apply_port_sec") \
+    PIPELINE_STAGE(SWITCH, OUT, MIRROR,         15, "ls_out_mirror")
 
 /* Logical router ingress stages. */
 #define ROUTER_IN_PIPELINE_STAGES                                         \
@@ -907,11 +889,9 @@ struct parsed_route *parsed_route_add(
 
 struct parsed_route *parsed_routes_add_static(
     const struct ovn_datapath *od,
-    const struct hmap *lr_ports,
     const struct nbrec_logical_router_static_route *route,
-    const struct hmap *bfd_connections,
     struct hmap *routes, struct simap *route_tables,
-    struct hmap *bfd_active_connections);
+    struct uuidset *bfd_active_connections);
 
 struct svc_monitors_map_data {
     const struct hmap *local_svc_monitors_map;
@@ -920,7 +900,7 @@ struct svc_monitors_map_data {
 };
 
 bool
-find_route_outport(const struct hmap *lr_ports, const char *output_port,
+find_route_outport(const struct ovn_datapath *od, const char *output_port,
                    const char *route_type, const char *route_desc,
                    const char *nexthop, bool is_ipv4,
                    bool force_out_port,
@@ -949,18 +929,34 @@ void northd_init(struct northd_data *data);
 void northd_indices_create(struct northd_data *data,
                            struct ovsdb_idl *ovnsb_idl);
 
-void route_policies_init(struct route_policies_data *);
-void route_policies_destroy(struct route_policies_data *);
-void build_parsed_routes(const struct ovn_datapath *, const struct hmap *,
-                         const struct hmap *, struct hmap *, struct simap *,
-                         struct hmap *);
+void build_parsed_routes(const struct ovn_datapath *, struct hmap *,
+                         struct simap *, struct uuidset *);
 uint32_t get_route_table_id(struct simap *, const char *);
 void routes_init(struct routes_data *);
 void routes_destroy(struct routes_data *);
 void routes_clear_tracked(struct routes_data *);
 
-void bfd_init(struct bfd_data *);
-void bfd_destroy(struct bfd_data *);
+struct bfd_entry {
+    struct hmap_node hmap_node;
+
+    const struct nbrec_bfd *nb_bt;
+    const struct sbrec_bfd *sb_bt;
+
+    char *logical_port;
+    char *dst_ip;
+    char *status;
+};
+
+struct bfd_entry *bfd_alloc_entry(struct hmap *bfd_connections,
+                                  const char *logical_port, const char *dst_ip,
+                                  const char *status);
+void bfd_erase_entry(struct bfd_entry *bfd_e);
+void bfd_set_status(struct bfd_entry *bfd_e, const char *status);
+const char *bfd_get_status(const char *db_status);
+struct bfd_entry *bfd_port_lookup(const struct hmap *bfd_map,
+                                  const char *logical_port,
+                                  const char *dst_ip);
+void bfd_destroy(struct hmap *bfd_connections);
 
 void bfd_sync_init(struct bfd_sync_data *);
 void bfd_sync_swap(struct bfd_sync_data *, struct sset *bfd_ports);
@@ -1017,15 +1013,18 @@ bool northd_handle_lb_data_changes(struct tracked_lb_data *,
                                    const struct hmap *lr_lb_map,
                                    struct northd_tracked_data *);
 
-void build_route_policies(struct ovn_datapath *, const struct hmap *,
-                          const struct hmap *, struct hmap *, struct hmap *,
-                          struct simap *);
-void bfd_table_sync(struct ovsdb_idl_txn *, const struct nbrec_bfd_table *,
-                    const struct hmap *, const struct hmap *,
-                    const struct hmap *, const struct hmap *,
+void bfd_table_sync(struct ovsdb_idl_txn *,
+                    const struct hmap *, struct hmap *,
                     struct sset *);
+struct route_policies_data;
+bool lflow_handle_route_policies_changes(struct route_policies_data *rp_data,
+                                         struct lflow_input *lflow_input,
+                                         struct lflow_table *lflows,
+                                         struct hmapx *dirty_lflow_refs);
+
 void build_bfd_map(const struct nbrec_bfd_table *,
-                   const struct sbrec_bfd_table *, struct hmap *);
+                   const struct sbrec_bfd_table *, struct hmap *,
+                   const struct uuidset *);
 
 void build_ic_learned_svc_monitors_map(
     struct hmap *ic_learned_svc_monitors_map,

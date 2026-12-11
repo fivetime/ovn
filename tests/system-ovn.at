@@ -1,6 +1,105 @@
 AT_BANNER([system-ovn])
 
 OVN_FOR_EACH_NORTHD([
+AT_SETUP([Transit router - tunneled neighbor admission])
+CHECK_SCAPY
+
+ovn_start
+OVS_TRAFFIC_VSWITCHD_START()
+ADD_BR([br-int])
+ADD_BR([br-phys])
+
+check ovs-ofctl add-flow br-phys actions=normal
+check ip addr add 192.0.2.1/24 dev br-phys
+check ip link set br-phys up
+check ovs-vsctl set Open_vSwitch . external_ids:system-id=hv1 \
+    external_ids:ovn-remote=unix:$ovs_base/ovn-sb/ovn-sb.sock \
+    external_ids:ovn-encap-type=geneve external_ids:ovn-encap-ip=192.0.2.1 \
+    external_ids:ovn-is-interconn=true \
+    -- set Bridge br-int fail-mode=secure other_config:disable-in-band=true
+start_daemon ovn-controller
+
+check ovn-sbctl chassis-add hv2 geneve 192.0.2.2 \
+    -- set Chassis hv2 other_config:is-remote=true
+check ovn-nbctl lr-add tr \
+    -- lrp-add tr local 00:00:00:00:01:01 10.0.1.1/24 fd00:1::1/64 \
+    -- lrp-add tr remote 00:00:00:00:02:01 10.0.2.1/24 fd00:2::1/64 \
+    -- set Logical_Router_Port remote options:requested-chassis=hv2 \
+    -- ls-add ls -- lsp-add-router-port ls ls-tr local \
+    -- lsp-add ls workload -- lsp-set-addresses workload '00:00:00:00:01:02 10.0.1.2'
+
+ADD_NAMESPACES(workload, underlay)
+ADD_VETH(workload, workload, br-int, "10.0.1.2/24", "00:00:00:00:01:02")
+ADD_VETH(underlay, underlay, br-phys, "192.0.2.2/24", "00:00:00:00:ff:02")
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+dp_key=$(fetch_column Datapath_Binding tunnel_key external_ids:name=tr)
+port_key=$(fetch_column Port_Binding tunnel_key logical_port=remote)
+underlay_mac=$(ovs-vsctl get Interface br-phys mac_in_use | tr -d '\"')
+
+cat > send-replies.py <<'EOF'
+import argparse
+from scapy.all import Ether, IP, IPv6, UDP, ARP, sendp
+from scapy.all import ICMPv6ND_NA, ICMPv6NDOptDstLLAddr
+from scapy.contrib.geneve import GENEVE, GeneveOptions
+
+parser = argparse.ArgumentParser()
+for name in ("datapath", "port", "host", "network"):
+    parser.add_argument(name, type=int)
+parser.add_argument("mac")
+parser.add_argument("underlay_mac")
+args = parser.parse_args()
+outer = (Ether(src="00:00:00:00:ff:02", dst=args.underlay_mac) /
+         IP(src="192.0.2.2", dst="192.0.2.1") / UDP(dport=6081) /
+         GENEVE(vni=args.datapath, options=GeneveOptions(
+             classid=0x102, type=0x80, data=(args.port << 16).to_bytes(4, "big"))))
+inner = Ether(src=args.mac, dst="00:00:00:00:03:01")
+ip4 = f"10.0.{args.network}.{args.host}"
+ip6 = f"fd00:{args.network}::{args.host}"
+sendp(outer / inner / ARP(op=2, hwsrc=args.mac, psrc=ip4, pdst="10.0.3.1"),
+      iface="underlay", verbose=False)
+sendp(outer / inner / IPv6(src=ip6, dst="fd00:3::1", hlim=255) /
+      ICMPv6ND_NA(tgt=ip6, S=1) / ICMPv6NDOptDstLLAddr(lladdr=args.mac),
+      iface="underlay", verbose=False)
+EOF
+
+send_replies() {
+    NS_CHECK_EXEC([underlay], [$PYTHON send-replies.py "$dp_key" "$port_key" "$1" "$2" "$3" "$underlay_mac"], [0], [], [ignore])
+}
+send_replies 2 2 00:00:00:00:02:02
+wait_column '00:00:00:00:02:02' MAC_Binding mac logical_port=remote ip=10.0.2.2
+wait_column '00:00:00:00:02:02' MAC_Binding mac logical_port=remote ip='"fd00:2::2"'
+
+check ovn-nbctl --wait=hv set Logical_Router_Port remote enabled=false
+send_replies 2 2 00:00:00:00:02:99
+send_replies 99 2 00:00:00:00:02:99
+remote_key=$port_key
+port_key=$(fetch_column Port_Binding tunnel_key logical_port=local)
+send_replies 99 1 00:00:00:00:01:99
+wait_column '00:00:00:00:01:99' MAC_Binding mac logical_port=local ip='"fd00:1::99"'
+port_key=$remote_key
+check_row_count MAC_Binding 0 logical_port=remote ip=10.0.2.99
+check_row_count MAC_Binding 0 logical_port=remote ip='"fd00:2::99"'
+check_column '00:00:00:00:02:02' MAC_Binding mac logical_port=remote ip=10.0.2.2
+check_column '00:00:00:00:02:02' MAC_Binding mac logical_port=remote ip='"fd00:2::2"'
+
+check ovn-nbctl --wait=hv set Logical_Router_Port remote enabled=true
+send_replies 99 2 00:00:00:00:02:99
+wait_column '00:00:00:00:02:99' MAC_Binding mac logical_port=remote ip=10.0.2.99
+wait_column '00:00:00:00:02:99' MAC_Binding mac logical_port=remote ip='"fd00:2::99"'
+
+dnl Discard cached tunnel flows before controller cleanup removes the tunnel.
+check ovs-appctl revalidator/purge
+OVN_CLEANUP_CONTROLLER([hv1])
+OVN_CLEANUP_NORTHD
+as
+OVS_TRAFFIC_VSWITCHD_STOP(["/failed to query port patch-.*/d
+/connection dropped.*/d"])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
 AT_SETUP([2 LRs connected via LS, gateway router, SNAT and DNAT])
 AT_KEYWORDS([ovnnat])
 
@@ -2547,6 +2646,256 @@ for i in $(seq 1 5); do
     echo Request $i
     NS_CHECK_EXEC([client], [wget http://172.16.1.150 -t 5 -T 1 --retry-connrefused -v -o wget$i.log])
 done
+
+OVN_CLEANUP_CONTROLLER([hv1])
+
+OVN_CLEANUP_NORTHD
+
+as
+OVS_TRAFFIC_VSWITCHD_STOP(["/failed to query port patch-.*/d
+/Failed to acquire.*/d
+/connection dropped.*/d"])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([load balancing with lb_force_snat_ip on a distributed gateway port])
+AT_KEYWORDS([ovnlb])
+
+CHECK_CONNTRACK()
+CHECK_CONNTRACK_NAT()
+ovn_start
+OVS_TRAFFIC_VSWITCHD_START()
+ADD_BR([br-int])
+
+# Set external-ids in br-int needed for ovn-controller.
+check ovs-vsctl \
+        -- set Open_vSwitch . external-ids:system-id=hv1 \
+        -- set Open_vSwitch . external-ids:ovn-remote=unix:$ovs_base/ovn-sb/ovn-sb.sock \
+        -- set Open_vSwitch . external-ids:ovn-encap-type=geneve \
+        -- set Open_vSwitch . external-ids:ovn-encap-ip=169.0.0.1 \
+        -- set bridge br-int fail-mode=secure other-config:disable-in-band=true
+
+# Start ovn-controller.
+start_daemon ovn-controller
+
+# Logical network:
+#
+#    foo -- R1 -- join -- R2 == alice
+#
+# R2 is not a gateway router; its "alice" port is a distributed gateway
+# port.  The load balancer is attached to R2 and its backend sits on
+# "alice", i.e. it is reached through the distributed gateway port, so the
+# load balanced traffic leaves R2 through that port and is what the forced
+# SNAT has to act on.
+
+check_uuid ovn-nbctl create Logical_Router name=R1
+check_uuid ovn-nbctl create Logical_Router name=R2
+
+check ovn-nbctl ls-add foo
+check ovn-nbctl ls-add alice
+check ovn-nbctl ls-add join
+
+# Connect foo to R1.
+check ovn-nbctl lrp-add R1 foo 00:00:01:01:02:03 192.168.1.1/24
+check ovn-nbctl lsp-add foo rp-foo -- set Logical_Switch_Port rp-foo \
+    type=router options:router-port=foo addresses=\"00:00:01:01:02:03\"
+
+# Connect alice to R2 through a distributed gateway port.
+check ovn-nbctl lrp-add R2 alice 00:00:02:01:02:03 172.16.1.1/24
+check ovn-nbctl lrp-set-gateway-chassis alice hv1 20
+check ovn-nbctl lsp-add alice rp-alice -- set Logical_Switch_Port rp-alice \
+    type=router options:router-port=alice addresses=\"00:00:02:01:02:03\"
+
+# Connect R1 to join.
+check ovn-nbctl lrp-add R1 R1_join 00:00:04:01:02:03 20.0.0.1/24
+check ovn-nbctl lsp-add join r1-join -- set Logical_Switch_Port r1-join \
+    type=router options:router-port=R1_join addresses='"00:00:04:01:02:03"'
+
+# Connect R2 to join.
+check ovn-nbctl lrp-add R2 R2_join 00:00:04:01:02:04 20.0.0.2/24
+check ovn-nbctl lsp-add join r2-join -- set Logical_Switch_Port r2-join \
+    type=router options:router-port=R2_join addresses='"00:00:04:01:02:04"'
+
+# Static routes.
+check ovn-nbctl lr-route-add R1 30.0.0.0/24 20.0.0.2
+check ovn-nbctl lr-route-add R1 172.16.1.0/24 20.0.0.2
+check ovn-nbctl lr-route-add R2 192.168.0.0/16 20.0.0.1
+
+# Logical port 'foo1' in switch 'foo'.  This is the client.
+ADD_NAMESPACES(foo1)
+ADD_VETH(foo1, foo1, br-int, "192.168.1.2/24", "f0:00:00:01:02:03", \
+         "192.168.1.1")
+check ovn-nbctl lsp-add foo foo1 \
+-- lsp-set-addresses foo1 "f0:00:00:01:02:03 192.168.1.2"
+
+# Logical port 'alice1' in switch 'alice'.  This is the backend.
+ADD_NAMESPACES(alice1)
+ADD_VETH(alice1, alice1, br-int, "172.16.1.2/24", "f0:00:00:01:02:04", \
+         "172.16.1.1")
+check ovn-nbctl lsp-add alice alice1 \
+-- lsp-set-addresses alice1 "f0:00:00:01:02:04 172.16.1.2"
+
+uuid=`ovn-nbctl create load_balancer vips:'"30.0.0.2:8000"'='"172.16.1.2:80"'`
+check ovn-nbctl set logical_router R2 load_balancer=$uuid
+
+# A plain subnet SNAT entry that also matches the load balanced traffic on
+# its way out of the distributed gateway port.  Its lr_out_snat priority is
+# shifted up on such a router, so it would take precedence over an
+# unshifted force SNAT flow and lb_force_snat_ip would be ignored.
+check ovn-nbctl lr-nat-add R2 snat 172.16.1.100 192.168.0.0/16
+
+check ovn-nbctl set logical_router R2 options:lb_force_snat_ip="172.16.1.1"
+
+check ovn-nbctl --wait=hv sync
+
+snat=$(ovn-debug lflow-stage-to-oftable lr_out_snat)
+OVS_WAIT_UNTIL([ovs-ofctl -O OpenFlow13 dump-flows br-int table=$snat | \
+grep 'nat(src=172.16.1.1)'])
+
+# Start a webserver on the backend.
+OVS_START_L7([alice1], [http])
+
+dnl A client behind R1 connects to the VIP.  The load balanced traffic leaves
+dnl R2 through the distributed gateway port and has to be SNATed to the forced
+dnl address, and the reply has to be unDNATed back to the VIP, otherwise the
+dnl client resets the connection.
+check ovs-appctl dpctl/flush-conntrack
+NS_CHECK_EXEC([foo1], [wget http://30.0.0.2:8000 -t 5 -T 1 --retry-connrefused -v -o wget-foo1.log])
+
+AT_CHECK([ovs-appctl dpctl/dump-conntrack | FORMAT_CT(172.16.1.2) | \
+          grep "src=192.168.1.2,dst=172.16.1.2," | sed -e 's/zone=[[0-9]]*/zone=<cleared>/'], [0], [dnl
+tcp,orig=(src=192.168.1.2,dst=172.16.1.2,sport=<cleared>,dport=<cleared>),reply=(src=172.16.1.2,dst=172.16.1.1,sport=<cleared>,dport=<cleared>),zone=<cleared>,protoinfo=(state=<cleared>)
+])
+
+dnl Hairpin: the backend connects to its own VIP.  Without the forced SNAT the
+dnl reply would carry identical source and destination addresses.
+check ovs-appctl dpctl/flush-conntrack
+NS_CHECK_EXEC([alice1], [wget http://30.0.0.2:8000 -t 5 -T 1 --retry-connrefused -v -o wget-alice1.log])
+
+AT_CHECK([ovs-appctl dpctl/dump-conntrack | FORMAT_CT(172.16.1.1) | \
+          sed -e 's/zone=[[0-9]]*/zone=<cleared>/'], [0], [dnl
+tcp,orig=(src=172.16.1.2,dst=172.16.1.2,sport=<cleared>,dport=<cleared>),reply=(src=172.16.1.2,dst=172.16.1.1,sport=<cleared>,dport=<cleared>),zone=<cleared>,protoinfo=(state=<cleared>)
+])
+
+OVN_CLEANUP_CONTROLLER([hv1])
+
+OVN_CLEANUP_NORTHD
+
+as
+OVS_TRAFFIC_VSWITCHD_STOP(["/failed to query port patch-.*/d
+/Failed to acquire.*/d
+/connection dropped.*/d"])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([load balancing with skip_snat on a distributed gateway port])
+AT_KEYWORDS([ovnlb])
+
+CHECK_CONNTRACK()
+CHECK_CONNTRACK_NAT()
+ovn_start
+OVS_TRAFFIC_VSWITCHD_START()
+ADD_BR([br-int])
+
+# Set external-ids in br-int needed for ovn-controller.
+check ovs-vsctl \
+        -- set Open_vSwitch . external-ids:system-id=hv1 \
+        -- set Open_vSwitch . external-ids:ovn-remote=unix:$ovs_base/ovn-sb/ovn-sb.sock \
+        -- set Open_vSwitch . external-ids:ovn-encap-type=geneve \
+        -- set Open_vSwitch . external-ids:ovn-encap-ip=169.0.0.1 \
+        -- set bridge br-int fail-mode=secure other-config:disable-in-band=true
+
+# Start ovn-controller.
+start_daemon ovn-controller
+
+# Logical network:
+#
+#    foo -- R1 -- join -- R2 == alice
+#
+# R2 is not a gateway router; its "alice" port is a distributed gateway
+# port.  The load balancer is attached to R2 and its backend sits on
+# "alice", i.e. it is reached through the distributed gateway port, so the
+# load balanced traffic leaves R2 through that port and is what the forced
+# SNAT has to act on.
+
+check_uuid ovn-nbctl create Logical_Router name=R1
+check_uuid ovn-nbctl create Logical_Router name=R2
+
+check ovn-nbctl ls-add foo
+check ovn-nbctl ls-add alice
+check ovn-nbctl ls-add join
+
+# Connect foo to R1.
+check ovn-nbctl lrp-add R1 foo 00:00:01:01:02:03 192.168.1.1/24
+check ovn-nbctl lsp-add foo rp-foo -- set Logical_Switch_Port rp-foo \
+    type=router options:router-port=foo addresses=\"00:00:01:01:02:03\"
+
+# Connect alice to R2 through a distributed gateway port.
+check ovn-nbctl lrp-add R2 alice 00:00:02:01:02:03 172.16.1.1/24
+check ovn-nbctl lrp-set-gateway-chassis alice hv1 20
+check ovn-nbctl lsp-add alice rp-alice -- set Logical_Switch_Port rp-alice \
+    type=router options:router-port=alice addresses=\"00:00:02:01:02:03\"
+
+# Connect R1 to join.
+check ovn-nbctl lrp-add R1 R1_join 00:00:04:01:02:03 20.0.0.1/24
+check ovn-nbctl lsp-add join r1-join -- set Logical_Switch_Port r1-join \
+    type=router options:router-port=R1_join addresses='"00:00:04:01:02:03"'
+
+# Connect R2 to join.
+check ovn-nbctl lrp-add R2 R2_join 00:00:04:01:02:04 20.0.0.2/24
+check ovn-nbctl lsp-add join r2-join -- set Logical_Switch_Port r2-join \
+    type=router options:router-port=R2_join addresses='"00:00:04:01:02:04"'
+
+# Static routes.
+check ovn-nbctl lr-route-add R1 30.0.0.0/24 20.0.0.2
+check ovn-nbctl lr-route-add R1 172.16.1.0/24 20.0.0.2
+check ovn-nbctl lr-route-add R2 192.168.0.0/16 20.0.0.1
+
+# Logical port 'foo1' in switch 'foo'.  This is the client.
+ADD_NAMESPACES(foo1)
+ADD_VETH(foo1, foo1, br-int, "192.168.1.2/24", "f0:00:00:01:02:03", \
+         "192.168.1.1")
+check ovn-nbctl lsp-add foo foo1 \
+-- lsp-set-addresses foo1 "f0:00:00:01:02:03 192.168.1.2"
+
+# Logical port 'alice1' in switch 'alice'.  This is the backend.
+ADD_NAMESPACES(alice1)
+ADD_VETH(alice1, alice1, br-int, "172.16.1.2/24", "f0:00:00:01:02:04", \
+         "172.16.1.1")
+check ovn-nbctl lsp-add alice alice1 \
+-- lsp-set-addresses alice1 "f0:00:00:01:02:04 172.16.1.2"
+
+uuid=`ovn-nbctl create load_balancer vips:'"30.0.0.2:8000"'='"172.16.1.2:80"'`
+check ovn-nbctl set logical_router R2 load_balancer=$uuid
+
+# A plain subnet SNAT entry that also matches the load balanced traffic on
+# its way out of the distributed gateway port.  Its lr_out_snat priority is
+# shifted up on such a router, so it would take precedence over an
+# unshifted skip_snat flow and the option would be ignored.
+check ovn-nbctl lr-nat-add R2 snat 172.16.1.100 192.168.0.0/16
+
+check ovn-nbctl set load_balancer $uuid options:skip_snat=true
+
+check ovn-nbctl --wait=hv sync
+
+# Start a webserver on the backend.
+OVS_START_L7([alice1], [http])
+
+dnl The load balanced traffic must not be SNATed: the backend replies to the
+dnl client's own address, and the reply has to be unDNATed back to the VIP.
+check ovs-appctl dpctl/flush-conntrack
+NS_CHECK_EXEC([foo1], [wget http://30.0.0.2:8000 -t 5 -T 1 --retry-connrefused -v -o wget-foo1.log])
+
+AT_CHECK([ovs-appctl dpctl/dump-conntrack | FORMAT_CT(192.168.1.2) | \
+          sed -e 's/zone=[[0-9]]*/zone=<cleared>/' -e 's/mark=[[0-9]]*/mark=<cleared>/'], [0], [dnl
+tcp,orig=(src=192.168.1.2,dst=30.0.0.2,sport=<cleared>,dport=<cleared>),reply=(src=172.16.1.2,dst=192.168.1.2,sport=<cleared>,dport=<cleared>),zone=<cleared>,mark=<cleared>,protoinfo=(state=<cleared>)
+])
+
+dnl No SNAT entry at all, in particular not the subnet SNAT one.
+AT_CHECK([ovs-appctl dpctl/dump-conntrack | grep -c "172.16.1.100"], [1], [0
+])
 
 OVN_CLEANUP_CONTROLLER([hv1])
 
@@ -7349,7 +7698,10 @@ OVS_WAIT_UNTIL([ip netns exec server bfdd-control status | grep -qi state=Down])
 
 check ovn-nbctl --bfd lr-policy-add R1 100 "ip4.src == 200.0.0.0/8" reroute 172.16.1.50,172.16.1.60
 wait_column "up" nb:bfd status dst_ip=172.16.1.50
-OVS_WAIT_UNTIL([ovn-sbctl dump-flows R1 | grep lr_in_policy_ecmp | grep -q 172.16.1.50])
+
+# Even though the policy is an ECMP policy, only one route is actually valid.
+# Therefore, the policy is installed in lr_in_policy instead of lr_in_policy_ecmp.
+OVS_WAIT_UNTIL([ovn-sbctl dump-flows R1 | grep 'lr_in_policy[[^_]]' | grep -q 172.16.1.50])
 
 check ovn-nbctl lr-policy-del R1
 wait_column "admin_down" nb:bfd status dst_ip=172.16.1.50
@@ -10348,6 +10700,7 @@ check ovn-nbctl set NB_Global . options:default_acl_drop=false \
     -- acl-add sw from-lport 20 "ip4 && icmp" allow-related \
     -- acl-add sw from-lport 10 "ip4" drop
 check ovn-nbctl --wait=hv sync
+check ovs-appctl revalidator/wait
 
 # 'vm1' should be able to ping 'vm2' directly.
 NS_CHECK_EXEC([vm1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | FORMAT_PING], \
@@ -10363,6 +10716,7 @@ check ovn-nbctl set NB_Global . options:default_acl_drop=true \
     -- --apply-after-lb acl-add sw from-lport 1 1 allow \
     -- acl-add sw to-lport 1 1 allow
 check ovn-nbctl --wait=hv sync
+check ovs-appctl revalidator/wait
 
 # 'vm1' should be able to ping 'vm2' directly.
 NS_CHECK_EXEC([vm1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | FORMAT_PING], \
@@ -10376,6 +10730,7 @@ check ovn-nbctl set NB_Global . options:default_acl_drop=false \
     -- --apply-after-lb acl-add sw from-lport 20 "ip4 && icmp" allow-related \
     -- --apply-after-lb acl-add sw from-lport 10 "ip4" drop
 check ovn-nbctl --wait=hv sync
+check ovs-appctl revalidator/wait
 
 # 'vm1' should be able to ping 'vm2' directly.
 NS_CHECK_EXEC([vm1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | FORMAT_PING], \
@@ -10391,6 +10746,7 @@ check ovn-nbctl set NB_Global . options:default_acl_drop=true \
     -- --apply-after-lb acl-add sw from-lport 20 "arp" allow-related \
     -- acl-add sw to-lport 1 1 allow
 check ovn-nbctl --wait=hv sync
+check ovs-appctl revalidator/wait
 
 # 'vm1' should be able to ping 'vm2' directly.
 NS_CHECK_EXEC([vm1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | FORMAT_PING], \
@@ -10404,6 +10760,7 @@ check ovn-nbctl set NB_Global . options:default_acl_drop=false \
     -- acl-add sw to-lport 20 "ip4 && icmp" allow-related \
     -- acl-add sw to-lport 10 "ip4" drop
 check ovn-nbctl --wait=hv sync
+check ovs-appctl revalidator/wait
 
 # 'vm1' should be able to ping 'vm2' directly.
 NS_CHECK_EXEC([vm1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | FORMAT_PING], \
@@ -10419,6 +10776,7 @@ check ovn-nbctl set NB_Global . options:default_acl_drop=true \
     -- acl-add sw to-lport 20 "ip4 && icmp" allow-related \
     -- acl-add sw to-lport 20 "arp" allow
 check ovn-nbctl --wait=hv sync
+check ovs-appctl revalidator/wait
 
 # 'vm1' should be able to ping 'vm2' directly.
 NS_CHECK_EXEC([vm1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | FORMAT_PING], \
@@ -11724,7 +12082,10 @@ ADD_VETH(lsp1, lsp1, br-int, "10.0.0.1/24", "00:00:00:00:00:01")
 ADD_NAMESPACES(lsp2)
 ADD_VETH(lsp2, lsp2, br-int, "10.0.0.2/24", "00:00:00:00:00:02")
 
-m4_define([PING_PCT], [grep -o "[[0-9]]\{1,3\}% packet loss"])
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+m4_define([PING_PCT], [grep -Eo "[[0-9]]+(\.[[0-9]]+)?% packet loss"])
 
 acl_test() {
     direction=$1
@@ -11733,6 +12094,9 @@ acl_test() {
 
     # First a baseline. If traffic isn't being allowed, then something is
     # very wrong.
+    # --wait=hv does not wait for cached datapath flows to be revalidated.
+    # Synchronize the datapath before each traffic assertion below.
+    check ovs-appctl revalidator/wait
     NS_CHECK_EXEC([lsp1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | PING_PCT], \
 [0], [dnl
 0% packet loss
@@ -11740,6 +12104,7 @@ acl_test() {
     # Add an untiered drop ACL. This should cause pings to fail.
     check ovn-nbctl --wait=hv $options acl-add $thing $direction 1000 "ip4.dst == 10.0.0.2" drop
     acl1_uuid=$(ovn-nbctl --bare --columns _uuid find ACL priority=1000)
+    check ovs-appctl revalidator/wait
     NS_CHECK_EXEC([lsp1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | PING_PCT], \
 [0], [dnl
 100% packet loss
@@ -11748,6 +12113,7 @@ acl_test() {
     # Change the tier to 3. Despite there being "holes" in tiers 0, 1, and 2,
     # the ACL should still apply, and pings should fail.
     check ovn-nbctl --wait=hv set ACL $acl1_uuid tier=3
+    check ovs-appctl revalidator/wait
     NS_CHECK_EXEC([lsp1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | PING_PCT], \
 [0], [dnl
 100% packet loss
@@ -11756,6 +12122,7 @@ acl_test() {
     # Add a tier-0 ACL that allows the traffic. The priority is only 4, but
     # since it is a higher tier, the traffic should be allowed.
     check ovn-nbctl --wait=hv $options acl-add $thing $direction 4 "ip4.dst == 10.0.0.2" allow
+    check ovs-appctl revalidator/wait
     NS_CHECK_EXEC([lsp1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | PING_PCT], \
 [0], [dnl
 0% packet loss
@@ -11765,6 +12132,7 @@ acl_test() {
     # to pass over the lower-priority tier-0 "allow" ACL, and move to the tier-3
     # ACL that drops the traffic.
     check ovn-nbctl --wait=hv $options acl-add $thing $direction 1000 "ip4.dst == 10.0.0.2" pass
+    check ovs-appctl revalidator/wait
     NS_CHECK_EXEC([lsp1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | PING_PCT], \
 [0], [dnl
 100% packet loss
@@ -11772,6 +12140,7 @@ acl_test() {
 
     # Remove the "pass" ACL, and the "allow" rule should kick back in.
     check ovn-nbctl --wait=hv --tier=0 acl-del $thing $direction 1000 "ip4.dst == 10.0.0.2"
+    check ovs-appctl revalidator/wait
     NS_CHECK_EXEC([lsp1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | PING_PCT], \
 [0], [dnl
 0% packet loss
@@ -11779,6 +12148,7 @@ acl_test() {
 
     # Removing the remaining 0-tier ACL should make traffic go back to being dropped.
     check ovn-nbctl --wait=hv acl-del $thing $direction 4 "ip4.dst == 10.0.0.2"
+    check ovs-appctl revalidator/wait
     NS_CHECK_EXEC([lsp1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | PING_PCT], \
 [0], [dnl
 100% packet loss
@@ -11788,6 +12158,7 @@ acl_test() {
     # default ACL action. Currently, the default is to allow traffic, so the
     # traffic should be allowed.
     check ovn-nbctl --wait=hv --tier=3 $options acl-add $thing $direction 2000 "ip4.dst == 10.0.0.2" pass
+    check ovs-appctl revalidator/wait
     NS_CHECK_EXEC([lsp1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | PING_PCT], \
 [0], [dnl
 0% packet loss
@@ -11795,6 +12166,7 @@ acl_test() {
 
     # Change the default ACL action to drop, and now the traffic should be dropped.
     check ovn-nbctl --wait=hv set NB_Global . options:default_acl_drop=true
+    check ovs-appctl revalidator/wait
     NS_CHECK_EXEC([lsp1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | PING_PCT], \
 [0], [dnl
 100% packet loss
@@ -11804,6 +12176,7 @@ acl_test() {
     # make traffic go back to passing.
     check ovn-nbctl clear NB_Global . options
     check ovn-nbctl --wait=hv acl-del $thing
+    check ovs-appctl revalidator/wait
     NS_CHECK_EXEC([lsp1], [ping -q -c 3 -i 0.3 -w 2 10.0.0.2 | PING_PCT], \
 [0], [dnl
 0% packet loss
@@ -12820,7 +13193,8 @@ NETNS_DAEMONIZE([vm2], [ncat -l -k 192.168.200.20 4242], [server2.pid])
 NETNS_DAEMONIZE([vm3], [ncat -l -k 192.168.200.30 4242], [server3.pid])
 
 check_snat() {
-    check ovn-nbctl lr-nat-del lr
+    # Use --if-exists since lr won't always have NATs present when we call this.
+    check ovn-nbctl --if-exists lr-nat-del lr
     check ovn-nbctl lr-nat-add lr snat 192.168.100.1 192.168.200.0/24
     check ovn-nbctl --match="tcp && tcp.src == 2001" lr-nat-add lr snat 192.168.100.11 192.168.200.0/24
     check ovn-nbctl --match="tcp && tcp.src == 2002" lr-nat-add lr snat 192.168.100.12 192.168.200.0/24
@@ -12841,7 +13215,8 @@ tcp,orig=(src=192.168.200.10,dst=192.168.100.10,sport=<cleared>,dport=<cleared>)
 }
 
 check_dnat() {
-    check ovn-nbctl lr-nat-del lr
+    # Use --if-exists since lr won't always have NATs present when we call this.
+    check ovn-nbctl --if-exists lr-nat-del lr
     check ovn-nbctl lr-nat-add lr dnat 192.168.100.100 192.168.200.10
     check ovn-nbctl --match="tcp && tcp.src == 2001" lr-nat-add lr dnat 192.168.100.100 192.168.200.20
     check ovn-nbctl --match="tcp && tcp.src == 2002" lr-nat-add lr dnat 192.168.100.100 192.168.200.30
@@ -12946,7 +13321,8 @@ NETNS_DAEMONIZE([vm2], [ncat -lk 2000::20 4242 > /dev/null], [server2.pid])
 NETNS_DAEMONIZE([vm3], [ncat -lk 2000::30 4242 > /dev/null], [server3.pid])
 
 check_snat() {
-    check ovn-nbctl lr-nat-del lr
+    # Use --if-exists since lr won't always have NATs present when we call this.
+    check ovn-nbctl --if-exists lr-nat-del lr
     check ovn-nbctl lr-nat-add lr snat 1000::1 2000::/64
     check ovn-nbctl --match="tcp && tcp.src == 2001" lr-nat-add lr snat 1000::11 2000::/64
     check ovn-nbctl --match="tcp && tcp.src == 2002" lr-nat-add lr snat 1000::12 2000::/64
@@ -12967,7 +13343,8 @@ tcp,orig=(src=2000::10,dst=1000::10,sport=<cleared>,dport=<cleared>),reply=(src=
 }
 
 check_dnat() {
-    check ovn-nbctl lr-nat-del lr
+    # Use --if-exists since lr won't always have NATs present when we call this.
+    check ovn-nbctl --if-exists lr-nat-del lr
     check ovn-nbctl lr-nat-add lr dnat 1000::100 2000::10
     check ovn-nbctl --match="tcp && tcp.src == 2001" lr-nat-add lr dnat 1000::100 2000::20
     check ovn-nbctl --match="tcp && tcp.src == 2002" lr-nat-add lr dnat 1000::100 2000::30
@@ -18395,6 +18772,35 @@ AT_CHECK_UNQUOTED(
 type=select,selection_method=dp_hash,bucket=bucket_id=0,weight:100,actions=load:2147483649->reg1[[0..31]],bucket=bucket_id=1,weight:200,actions=load:2147483650->reg1[[0..31]]: GID
 ])
 
+# With ECMP selection fields the group uses the hash selection method,
+# which a NIC can offload.
+check ovn-nbctl --wait=hv set logical_switch ls-evpn \
+    other_config:dynamic-routing-fdb-ecmp-selection-fields="ip_src,ip_dst,tp_src,tp_dst"
+AT_CHECK_UNQUOTED(
+    [ovn-appctl group-table-list | \
+     sed 's/:[[[:space:]]]*[[0-9]]*$/: GID/'], [0], [dnl
+type=select,selection_method=hash,fields(ip_dst,ip_proto,ip_src,sctp_dst,sctp_src,tcp_dst,tcp_src,udp_dst,udp_src),bucket=bucket_id=0,weight:100,actions=load:2147483649->reg1[[0..31]],bucket=bucket_id=1,weight:200,actions=load:2147483650->reg1[[0..31]]: GID
+])
+OVS_WAIT_UNTIL([ovs-ofctl -O OpenFlow15 dump-groups br-int | \
+                grep -q 'selection_method=hash'])
+
+# A field that is not supported keeps dp_hash.
+check ovn-nbctl --wait=hv set logical_switch ls-evpn \
+    other_config:dynamic-routing-fdb-ecmp-selection-fields="ip_src,foo"
+AT_CHECK_UNQUOTED(
+    [ovn-appctl group-table-list | \
+     sed 's/:[[[:space:]]]*[[0-9]]*$/: GID/'], [0], [dnl
+type=select,selection_method=dp_hash,bucket=bucket_id=0,weight:100,actions=load:2147483649->reg1[[0..31]],bucket=bucket_id=1,weight:200,actions=load:2147483650->reg1[[0..31]]: GID
+])
+
+check ovn-nbctl --wait=hv remove logical_switch ls-evpn \
+    other_config dynamic-routing-fdb-ecmp-selection-fields
+AT_CHECK_UNQUOTED(
+    [ovn-appctl group-table-list | \
+     sed 's/:[[[:space:]]]*[[0-9]]*$/: GID/'], [0], [dnl
+type=select,selection_method=dp_hash,bucket=bucket_id=0,weight:100,actions=load:2147483649->reg1[[0..31]],bucket=bucket_id=1,weight:200,actions=load:2147483650->reg1[[0..31]]: GID
+])
+
 # Verify learning suppression flows: two ECMP drop flows added.
 AT_CHECK_UNQUOTED(
     [ovs-ofctl dump-flows br-int table=OFTABLE_LEARN_REMOTE_FDB | grep priority | \
@@ -18488,6 +18894,14 @@ f0:00:0f:16:01:10 dev $LO_NAME master $BR_NAME static
 f0:00:0f:16:01:10 dev $LO_NAME vlan 1 master $BR_NAME static
 f0:00:0f:16:01:20 dev $LO_NAME master $BR_NAME static
 f0:00:0f:16:01:20 dev $LO_NAME vlan 1 master $BR_NAME static
+])
+
+# Simulate workload externally added to lo.
+check bridge fdb add f0:00:ef:16:10:10 dev $LO_NAME master static
+check bridge fdb add f0:00:ef:16:10:20 dev $LO_NAME master extern_learn
+check bridge fdb replace f0:00:ef:16:10:20 dev $LO_NAME master static
+
+OVS_WAIT_FOR_OUTPUT_UNQUOTED([bridge fdb show | grep $LO_NAME | grep "f0:00:ef:16:10:" | sort], [0], [dnl
 ])
 
 AS_BOX([L2 EVPN learned FDB advertising])
@@ -20267,7 +20681,6 @@ start_tcp_server_client() {
     # Start a TCP server
     : > output.txt
     NETNS_DAEMONIZE($server_ns, [server.py -i $sip -p $port], [server.pid])
-    on_exit 'kill $(cat server.pid)'
 
     # Ensure TCP server is ready for connections
     if [[ "$wait_for_server" == "yes" ]]; then
@@ -20283,7 +20696,6 @@ Server Ready
     fi
 
     NETNS_DAEMONIZE($client_ns, [client.py -f "$fifo_path" -i $sip -p $port], [client.pid])
-    on_exit 'kill $(cat client.pid)'
 }
 
 validate_traffic() {
@@ -20502,6 +20914,8 @@ AT_CLEANUP
 OVN_FOR_EACH_NORTHD([
 AT_SETUP([Network Function - vtap mode])
 AT_SKIP_IF([test $HAVE_TCPDUMP = no])
+TAG_UNSTABLE
+
 ovn_start
 OVS_TRAFFIC_VSWITCHD_START()
 
@@ -20615,11 +21029,11 @@ validate_nf_vtap_with_traffic() {
     nf_up nf-vtap
     nf_down nf-vtap2
     check ovn-nbctl set network_function_group $nfg_uuid fallback=fail-close
-    check ovn-nbctl --wait=hv sync
 
     # Wait for the health check to mark nf0 as the active NF.
     wait_column "$nf0_uuid" nb:network_function_group \
         network_function_active name=nfg0
+    check ovn-nbctl --wait=hv sync
 
     NETNS_START_TCPDUMP([nf], [-nvvv -i nf-vtap $pcap_filter], [tcpdump-nf-vtap])
 
@@ -20640,11 +21054,11 @@ validate_nf_vtap_with_traffic() {
     # Bring nf0 down, nf1 up (failover)
     nf_down nf-vtap
     nf_up nf-vtap2
-    check ovn-nbctl --wait=hv sync
 
     # Wait for the health check to fail over to nf1.
     wait_column "$nf1_uuid" nb:network_function_group \
         network_function_active name=nfg0
+    check ovn-nbctl --wait=hv sync
 
     NETNS_START_TCPDUMP([nf], [-nvvv -i nf-vtap2 $pcap_filter], [tcpdump-nf-vtap])
 
@@ -20665,11 +21079,11 @@ validate_nf_vtap_with_traffic() {
     # Bring nf0 back up and nf1 down (fallback to nf0)
     nf_up nf-vtap
     nf_down nf-vtap2
-    check ovn-nbctl --wait=hv sync
 
     # Wait for the health check to fall back to nf0.
     wait_column "$nf0_uuid" nb:network_function_group \
         network_function_active name=nfg0
+    check ovn-nbctl --wait=hv sync
 
     NETNS_START_TCPDUMP([nf], [-nvvv -i nf-vtap $pcap_filter], [tcpdump-nf-vtap])
 
@@ -20691,11 +21105,11 @@ validate_nf_vtap_with_traffic() {
     nf_down nf-vtap
     nf_down nf-vtap2
     check ovn-nbctl set network_function_group $nfg_uuid fallback=fail-close
-    check ovn-nbctl --wait=hv sync
 
     # Wait for the health check to mark the NFG as having no active NF.
     wait_column "" nb:network_function_group \
         network_function_active name=nfg0
+    check ovn-nbctl --wait=hv sync
 
     NETNS_START_TCPDUMP([nf], [-nvvv -i nf-vtap $pcap_filter], [tcpdump-nf-vtap])
 
@@ -21092,6 +21506,63 @@ check_row_count Learned_Route 0 ip_prefix=10.10.7.1
 AT_CHECK_UNQUOTED([route_recomputes], [0], [$re_recompute
 ])
 check ip route del 10.10.7.1 vrf vrf-$vni
+
+# A route can name its next hop through a kernel nexthop object instead of
+# carrying it inline.  The kernel does not report the route again when the
+# object it names changes, so ovn-controller has to watch the nexthop table.
+# Skip this part where nexthop objects are not available.
+if ip nexthop show > /dev/null 2>&1; then
+
+AS_BOX([$(date +%H:%M:%S.%03N) Learned route through a nexthop object])
+
+# Make the kernel describe the route through the nexthop id alone.  In
+# compatibility mode, which is the default, it reports the resolved next hop
+# inline as well and reannounces the route whenever the object changes, so the
+# nexthop table would not be what drives the relearning.
+compat_mode=$(sysctl -n net.ipv4.nexthop_compat_mode)
+on_exit "sysctl -wq net.ipv4.nexthop_compat_mode=$compat_mode"
+check sysctl -wq net.ipv4.nexthop_compat_mode=0
+
+nh_used=$(nexthop_alloc)
+check ip nexthop add id $nh_used via 20.0.0.25 dev local-bgp-port
+on_exit "ip nexthop del id $nh_used"
+check ip route add 10.10.5.1 nhid $nh_used vrf vrf-$vni proto zebra
+
+wait_row_count Learned_Route 1 ip_prefix=10.10.5.1 nexthop=20.0.0.25
+
+# Adding the route above leaves work behind that would otherwise land in the
+# middle of the check below, wait for it to finish first.
+check ovn-nbctl --wait=hv sync
+OVS_WAIT_UNTIL([settled=$(route_recomputes); sleep 2;
+                test "$settled" = "$(route_recomputes)"])
+
+# No route names this object, so there is nothing to relearn for it.
+re_recompute=$(route_recomputes)
+nh_unused=$(nexthop_alloc)
+check ip nexthop add id $nh_unused via 20.0.0.26 dev local-bgp-port
+on_exit "ip nexthop del id $nh_unused"
+check ovn-nbctl --wait=hv sync
+AT_CHECK_UNQUOTED([route_recomputes], [0], [$re_recompute
+])
+
+# Replacing the object the route does name moves the route, even though the
+# kernel reports nothing about the route itself.  Relearning has to happen for
+# this change, waiting for the route to move would also accept it happening
+# later on for an unrelated reason.
+re_recompute=$(route_recomputes)
+check ip nexthop replace id $nh_used via 20.0.0.27 dev local-bgp-port
+check ovn-nbctl --wait=hv sync
+AT_CHECK_UNQUOTED([route_recomputes], [0], [$re_recompute
+])
+
+wait_row_count Learned_Route 1 ip_prefix=10.10.5.1 nexthop=20.0.0.27
+
+# Restore what the rest of the test expects to find.
+check ip route del 10.10.5.1 vrf vrf-$vni
+wait_row_count Learned_Route 0 ip_prefix=10.10.5.1
+check sysctl -wq net.ipv4.nexthop_compat_mode=$compat_mode
+
+fi
 
 # Verify that we can have one router read and another write from the same
 # vrf table.
@@ -21788,7 +22259,6 @@ ADD_VETH(ext-foo, ext-foo, br-ext, "172.16.1.100/24", "00:10:10:01:02:13", \
 # Create distributed nat and set gw chassis to non-exisrting
 # one - to check distributed NAT on non gw-chassis.
 check ovn-nbctl lrp-set-gateway-chassis rp-public hv2
-check ovn-nbctl lr-nat-del lr1
 check ovn-nbctl --wait=hv lr-nat-add lr1 \
     dnat_and_snat 172.16.0.1 192.168.1.2 sw01-x 00:00:04:00:00:01
 
@@ -21976,7 +22446,7 @@ check ovs-appctl dpctl/flush-conntrack
 # exit before sending all the data.
 # Test client -> server direction.
 NETNS_DAEMONIZE([server], [ncat --no-shutdown -l 172.16.1.2 8080 > tcp_server.rcvd], [server.pid])
-NS_CHECK_EXEC([client], [ncat -w 1 172.16.1.2 8080 < datafile], [0], [ignore], [ignore])
+NS_CHECK_EXEC([client], [ncat --send-only -w 1 172.16.1.2 8080 < datafile], [0], [ignore], [ignore])
 
 OVS_WAIT_UNTIL([test -s tcp_server.rcvd])
 check cmp datafile tcp_server.rcvd
@@ -21986,7 +22456,7 @@ kill $(cat server.pid) 2>/dev/null || true
 
 # Test server -> client direction.
 NETNS_DAEMONIZE([client], [ncat --no-shutdown -l 172.16.1.3 8081 > tcp_client.rcvd], [client.pid])
-NS_CHECK_EXEC([server], [ncat -w 1 172.16.1.3 8081 < datafile], [0], [ignore], [ignore])
+NS_CHECK_EXEC([server], [ncat --send-only -w 1 172.16.1.3 8081 < datafile], [0], [ignore], [ignore])
 
 OVS_WAIT_UNTIL([test -s tcp_client.rcvd])
 check cmp datafile tcp_client.rcvd
@@ -22353,8 +22823,8 @@ check ovn-nbctl --wait=hv sync
 
 dnl Check mac address of probe requests and replies, they should use the
 dnl global svc_monitor_mac.
-NETNS_START_TCPDUMP([lsp], [-nne -i lsp -Q in 'udp port 42'], [lsp_in])
-NETNS_START_TCPDUMP([lsp], [-nne -i lsp -Q out 'udp port 42 || icmp'], [lsp_out])
+NETNS_START_TCPDUMP([lsp], [-nneq -i lsp -Q in 'udp port 42'], [lsp_in])
+NETNS_START_TCPDUMP([lsp], [-nneq -i lsp -Q out 'udp port 42 || icmp'], [lsp_out])
 
 dnl Start a backend server, the monitor should change status to "online".
 NETNS_DAEMONIZE([lsp], [ncat -l -u 42], [nc.pid])

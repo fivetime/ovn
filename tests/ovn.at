@@ -2457,6 +2457,8 @@ check ovstest test-vector shrink
 check ovstest test-vector clone
 
 check ovstest test-vector pointers
+
+check ovstest test-vector steal
 AT_CLEANUP
 
 AT_SETUP([Sparse array operations])
@@ -6666,7 +6668,7 @@ check ovn-nbctl lrp-add R2 R2_R1 00:00:00:02:03:05 20.0.0.2/24 peer=R1_R2
 
 #install static routes
 check ovn-nbctl lr-route-add R1 172.16.1.0/24 20.0.0.2
-check ovn-nbctl lr-route-add R2 172.16.2.0/24 20.0.0.2 R1_R2
+check ovn-nbctl lr-route-add R1 172.16.2.0/24 20.0.0.2 R1_R2
 check ovn-nbctl lr-route-add R2 192.168.1.0/24 20.0.0.1
 
 # Create logical port foo1 in foo
@@ -9649,8 +9651,8 @@ check ovn-nbctl --wait=sb lsp-add sw0 p26 -- lsp-set-addresses p26 dynamic
 check_dynamic_addresses p26 "0a:00:00:a8:01:17 192.168.1.16"
 
 # Test for exhausting subnet address space.
-check ovn-nbctl ls-add sw2 -- add Logical-Switch sw2 other_config subnet=172.16.1.0/30
-check ovn-nbctl --wait=sb lsp-add sw2 p27 -- lsp-set-addresses p27 dynamic
+check ovn-nbctl --wait=sb ls-add sw2 -- add Logical-Switch sw2 other_config subnet=172.16.1.0/30 \
+                       -- lsp-add sw2 p27 -- lsp-set-addresses p27 dynamic
 check_dynamic_addresses p27 "0a:00:00:10:01:03 172.16.1.2"
 
 check ovn-nbctl --wait=sb lsp-add sw2 p28 -- lsp-set-addresses p28 dynamic
@@ -19891,8 +19893,8 @@ check_column "$hv3_uuid" sb:Port_Binding chassis logical_port=mp-ls1-ls2-lp2
 AT_CHECK([ovn-sbctl lflow-list ls1 | grep mirror| ovn_strip_lflows], [0], [dnl
   table=??(ls_in_mirror       ), priority=0    , match=(1), action=(next;)
   table=??(ls_in_mirror       ), priority=100  , match=(inport == "ls1-lp1"), action=(mirror("mp-ls1-ls2-lp2"); next;)
-  table=??(ls_out_mirror      ), priority=0    , match=(1), action=(next;)
-  table=??(ls_out_mirror      ), priority=100  , match=(outport == "ls1-lp1"), action=(mirror("mp-ls1-ls2-lp2"); next;)
+  table=??(ls_out_mirror      ), priority=0    , match=(1), action=(output;)
+  table=??(ls_out_mirror      ), priority=100  , match=(outport == "ls1-lp1"), action=(mirror("mp-ls1-ls2-lp2"); output;)
 ])
 
 as hv2 reset_pcap_file hv2-vif1 hv2/vif1
@@ -19942,7 +19944,7 @@ check_row_count Port_Binding 0 logical_port=mp-ls1-ls2-lp2
 
 AT_CHECK([ovn-sbctl lflow-list ls1 | grep mirror| ovn_strip_lflows], [0], [dnl
   table=??(ls_in_mirror       ), priority=0    , match=(1), action=(next;)
-  table=??(ls_out_mirror      ), priority=0    , match=(1), action=(next;)
+  table=??(ls_out_mirror      ), priority=0    , match=(1), action=(output;)
 ])
 
 as hv3 reset_pcap_file hv3-vif1 hv3/vif1
@@ -19977,9 +19979,9 @@ AT_CHECK([ovn-sbctl lflow-list ls1 | grep mirror | ovn_strip_lflows], [0], [dnl
   table=??(ls_in_mirror       ), priority=0    , match=(1), action=(next;)
   table=??(ls_in_mirror       ), priority=100  , match=(inport == "ls1-lp1"), action=(mirror("mp-ls1-ls2-lp2"); next;)
   table=??(ls_in_mirror       ), priority=300  , match=(inport == "ls1-lp1" && (1)), action=(next;)
-  table=??(ls_out_mirror      ), priority=0    , match=(1), action=(next;)
-  table=??(ls_out_mirror      ), priority=100  , match=(outport == "ls1-lp1"), action=(mirror("mp-ls1-ls2-lp2"); next;)
-  table=??(ls_out_mirror      ), priority=300  , match=(outport == "ls1-lp1" && (1)), action=(next;)
+  table=??(ls_out_mirror      ), priority=0    , match=(1), action=(output;)
+  table=??(ls_out_mirror      ), priority=100  , match=(outport == "ls1-lp1"), action=(mirror("mp-ls1-ls2-lp2"); output;)
+  table=??(ls_out_mirror      ), priority=300  , match=(outport == "ls1-lp1" && (1)), action=(output;)
 ])
 
 AT_CHECK([ovn-sbctl lflow-list ls1 | grep ls_out_pre_acl | ovn_strip_lflows], [0], [dnl
@@ -19992,7 +19994,7 @@ AT_CHECK([ovn-sbctl lflow-list ls1 | grep ls_out_pre_acl | ovn_strip_lflows], [0
 check ovn-nbctl --wait=sb lsp-del ls2-lp2
 AT_CHECK([ovn-sbctl lflow-list ls1 | grep mirror | ovn_strip_lflows], [0], [dnl
   table=??(ls_in_mirror       ), priority=0    , match=(1), action=(next;)
-  table=??(ls_out_mirror      ), priority=0    , match=(1), action=(next;)
+  table=??(ls_out_mirror      ), priority=0    , match=(1), action=(output;)
 ])
 
 check ovn-nbctl lsp-add ls2 ls2-lp2
@@ -20015,10 +20017,10 @@ AT_CHECK([ovn-sbctl lflow-list ls1 | grep mirror| ovn_strip_lflows], [0], [dnl
   table=??(ls_in_mirror       ), priority=100  , match=(inport == "ls1-lp1"), action=(mirror("mp-ls1-ls2-lp2"); next;)
   table=??(ls_in_mirror       ), priority=300  , match=(inport == "ls1-lp1" && (1)), action=(next;)
   table=??(ls_in_mirror       ), priority=400  , match=(inport == "ls1-lp1" && (udp.dst == 4369)), action=(mirror("mp-ls1-ls2-lp2"); next;)
-  table=??(ls_out_mirror      ), priority=0    , match=(1), action=(next;)
-  table=??(ls_out_mirror      ), priority=100  , match=(outport == "ls1-lp1"), action=(mirror("mp-ls1-ls2-lp2"); next;)
-  table=??(ls_out_mirror      ), priority=300  , match=(outport == "ls1-lp1" && (1)), action=(next;)
-  table=??(ls_out_mirror      ), priority=400  , match=(outport == "ls1-lp1" && (udp.dst == 4369)), action=(mirror("mp-ls1-ls2-lp2"); next;)
+  table=??(ls_out_mirror      ), priority=0    , match=(1), action=(output;)
+  table=??(ls_out_mirror      ), priority=100  , match=(outport == "ls1-lp1"), action=(mirror("mp-ls1-ls2-lp2"); output;)
+  table=??(ls_out_mirror      ), priority=300  , match=(outport == "ls1-lp1" && (1)), action=(output;)
+  table=??(ls_out_mirror      ), priority=400  , match=(outport == "ls1-lp1" && (udp.dst == 4369)), action=(mirror("mp-ls1-ls2-lp2"); output;)
 ])
 
 AT_CHECK([ovn-sbctl lflow-list ls1 | grep ls_out_pre_acl | ovn_strip_lflows], [0], [dnl
@@ -26589,9 +26591,18 @@ packet_out_ts() {
     dnl Prints the send time (in ms) of the $1-th OFPT_PACKET_OUT
     dnl message in hv1/ovs-vswitchd.log.  The first field of a log
     dnl line is the UTC timestamp with millisecond precision.
+    dnl
+    dnl Only the whole-second part is passed to date(1) and the
+    dnl millisecond field is taken from the timestamp itself.
+    dnl The current version of date(1) shipping with Ubuntu 26.04 drops
+    dnl leading zeros in the nanosecond field before truncating for %3N
+    dnl producing the wrong millisecond value.
     grep "received: OFPT_PACKET_OUT" hv1/ovs-vswitchd.log \
         | awk -F'|' -v n="$1" 'NR==n { print $1 }' \
-        | while read -r ts; do date -d "$ts" +%s%3N; done
+        | while read -r ts; do
+            ms=${ts##*.}; ms=${ms%Z}
+            echo $(( $(date -d "${ts%%.*}Z" +%s) * 1000 + 10#$ms ))
+          done
 }
 round_time() {
     dnl The IGMP query of round $1 is the (2n-1)-th OFPT_PACKET_OUT.
@@ -34389,8 +34400,9 @@ wait_row_count Port_Binding 1 logical_port=sw0-p2 chassis=$ch
 
 northd_version=$(ovn-sbctl get SB_Global . options:northd_internal_version | sed s/\"//g)
 echo "northd version = $northd_version"
-AT_CHECK([grep -c $northd_version hv1/ovn-controller.log], [0], [1
+AT_CHECK([grep -c "$northd_version" hv1/ovn-controller.log], [0], [1
 ])
+AT_CHECK([echo "$northd_version" | grep -q "\s"], [1])
 
 # Stop ovn-northd so that we can modify the northd_version.
 as northd
@@ -37999,15 +38011,7 @@ echo " table=OFTABLE_CHK_IN_PORT_SEC_ND, priority=80,arp,reg14=0x$sw0p1_key,meta
  table=OFTABLE_CHK_IN_PORT_SEC_ND, priority=80,icmp6,reg14=0x$sw0p1_key,metadata=0x1,nw_ttl=255,icmp_type=135 actions=load:0x1->NXM_NX_REG10[[12]]
  table=OFTABLE_CHK_IN_PORT_SEC_ND, priority=80,icmp6,reg14=0x$sw0p1_key,metadata=0x1,nw_ttl=255,icmp_type=136 actions=load:0x1->NXM_NX_REG10[[12]]
  table=OFTABLE_CHK_IN_PORT_SEC_ND, priority=90,arp,reg14=0x$sw0p1_key,metadata=0x1,dl_src=00:00:00:00:00:03,arp_spa=10.0.0.3,arp_sha=00:00:00:00:00:03 actions=load:0->NXM_NX_REG10[[12]]
- table=OFTABLE_CHK_IN_PORT_SEC_ND, priority=90,arp,reg14=0x$sw0p1_key,metadata=0x1,dl_src=00:00:00:00:00:13,arp_spa=10.0.0.13,arp_sha=00:00:00:00:00:13 actions=load:0->NXM_NX_REG10[[12]]
- table=OFTABLE_CHK_IN_PORT_SEC_ND, priority=90,icmp6,reg14=0x$sw0p1_key,metadata=0x1,dl_src=00:00:00:00:00:03,nw_ttl=255,icmp_type=135,icmp_code=0,nd_sll=00:00:00:00:00:00 actions=load:0->NXM_NX_REG10[[12]]
- table=OFTABLE_CHK_IN_PORT_SEC_ND, priority=90,icmp6,reg14=0x$sw0p1_key,metadata=0x1,dl_src=00:00:00:00:00:03,nw_ttl=255,icmp_type=135,icmp_code=0,nd_sll=00:00:00:00:00:03 actions=load:0->NXM_NX_REG10[[12]]
- table=OFTABLE_CHK_IN_PORT_SEC_ND, priority=90,icmp6,reg14=0x$sw0p1_key,metadata=0x1,dl_src=00:00:00:00:00:03,nw_ttl=255,icmp_type=136,icmp_code=0,nd_tll=00:00:00:00:00:00 actions=load:0->NXM_NX_REG10[[12]]
- table=OFTABLE_CHK_IN_PORT_SEC_ND, priority=90,icmp6,reg14=0x$sw0p1_key,metadata=0x1,dl_src=00:00:00:00:00:03,nw_ttl=255,icmp_type=136,icmp_code=0,nd_tll=00:00:00:00:00:03 actions=load:0->NXM_NX_REG10[[12]]
- table=OFTABLE_CHK_IN_PORT_SEC_ND, priority=90,icmp6,reg14=0x$sw0p1_key,metadata=0x1,dl_src=00:00:00:00:00:13,nw_ttl=255,icmp_type=135,icmp_code=0,nd_sll=00:00:00:00:00:00 actions=load:0->NXM_NX_REG10[[12]]
- table=OFTABLE_CHK_IN_PORT_SEC_ND, priority=90,icmp6,reg14=0x$sw0p1_key,metadata=0x1,dl_src=00:00:00:00:00:13,nw_ttl=255,icmp_type=135,icmp_code=0,nd_sll=00:00:00:00:00:13 actions=load:0->NXM_NX_REG10[[12]]
- table=OFTABLE_CHK_IN_PORT_SEC_ND, priority=90,icmp6,reg14=0x$sw0p1_key,metadata=0x1,dl_src=00:00:00:00:00:13,nw_ttl=255,icmp_type=136,icmp_code=0,nd_tll=00:00:00:00:00:00 actions=load:0->NXM_NX_REG10[[12]]
- table=OFTABLE_CHK_IN_PORT_SEC_ND, priority=90,icmp6,reg14=0x$sw0p1_key,metadata=0x1,dl_src=00:00:00:00:00:13,nw_ttl=255,icmp_type=136,icmp_code=0,nd_tll=00:00:00:00:00:13 actions=load:0->NXM_NX_REG10[[12]]" > hv1_t${in_port_sec_nd}_flows.expected
+ table=OFTABLE_CHK_IN_PORT_SEC_ND, priority=90,arp,reg14=0x$sw0p1_key,metadata=0x1,dl_src=00:00:00:00:00:13,arp_spa=10.0.0.13,arp_sha=00:00:00:00:00:13 actions=load:0->NXM_NX_REG10[[12]]" > hv1_t${in_port_sec_nd}_flows.expected
 
 check_port_sec_offlows hv1 OFTABLE_CHK_IN_PORT_SEC_ND
 
@@ -39078,6 +39082,83 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD([
+AT_SETUP([MAC binding aging - probing off-subnet next hop])
+CHECK_SCAPY
+ovn_start
+
+aging_th=10
+net_add n1
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+ovn-appctl -t ovn-controller vlog/set mac_cache:file:dbg pinctrl:file:dbg
+
+check ovn-nbctl                                                             \
+    -- ls-add ls1                                                           \
+    -- lr-add lr                                                            \
+    -- set logical_router lr options:mac_binding_age_threshold=$aging_th    \
+    -- lrp-add lr lr-ls1 00:00:00:00:10:00 10.10.10.1/32 fd11::1/128        \
+    -- lsp-add-router-port ls1 ls1-lr lr-ls1                                \
+    -- lsp-add ls1 vif1                                                     \
+    -- lsp-set-addresses vif1 "unknown"
+
+# Off-subnet next hops reachable through the router port via explicit
+# output_port routes, as documented in ovn-nb.xml.
+check ovn-nbctl lr-route-add lr 10.10.30.0/24 10.10.20.100 lr-ls1
+check ovn-nbctl lr-route-add lr fd30::/64 fd20::64 lr-ls1
+
+check ovs-vsctl                                                             \
+    -- add-port br-int vif1                                                 \
+    -- set interface vif1 external-ids:iface-id=vif1                        \
+    options:tx_pcap=hv1/vif1-tx.pcap options:rxq_pcap=hv1/vif1-rx.pcap
+
+OVN_POPULATE_ARP
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+# Wait for pinctrl thread to be connected.
+OVS_WAIT_UNTIL([grep pinctrl hv1/ovn-controller.log | grep -q connected])
+
+# Learn MAC bindings for the off-subnet next hops.
+send_garp hv1 vif1 2 00:00:00:00:10:1a ff:ff:ff:ff:ff:ff 10.10.20.100 10.10.20.100
+wait_row_count mac_binding 1 ip="10.10.20.100" logical_port="lr-ls1"
+
+send_na hv1 vif1 00:00:00:00:10:1a 00:00:00:00:10:00 fd20::64 fd11::1
+wait_row_count mac_binding 1 ip=\"fd20::64\" logical_port=\"lr-ls1\"
+
+# Send IPv4 and IPv6 UDP traffic so the router resolves and uses the learned
+# bindings (this refreshes the OFTABLE_MAC_BINDING entries).  Use a src MAC
+# different from the one learned via GARP/NA so OFTABLE_MAC_CACHE_USE is not
+# reset (that would keep the timestamp fresh and suppress probing).
+send_udp hv1 vif1 00:00:00:00:10:00 00:00:00:00:10:2a 10.10.30.1 172.16.1.1
+send_udp6 hv1 vif1 00:00:00:00:10:00 00:00:00:00:10:2a fd30::1 fd55::1
+
+OVS_WAIT_UNTIL([ovs-ofctl dump-flows br-int table=OFTABLE_MAC_BINDING | \
+                sed 's/reg15=0x.,metadata=0x./reg15=<cleared>,metadata=<cleared>/g' | \
+                grep -q "reg0=0xa0a1464,reg15=<cleared>,metadata=<cleared> actions=mod_dl_dst:00:00:00:00:10:1a"])
+
+# Wait until entries in OFTABLE_MAC_CACHE_USE are stale.
+OVS_WAIT_UNTIL([test $(ovs-ofctl dump-flows br-int table=OFTABLE_MAC_CACHE_USE | \
+                       awk '/nw_src=10.10.20.100/{print substr($6,10,1)}') -ge $((aging_th/2))])
+OVS_WAIT_UNTIL([test $(ovs-ofctl dump-flows br-int table=OFTABLE_MAC_CACHE_USE | \
+                       awk '/ipv6_src=fd20::64/{print substr($6,10,1)}') -ge $((aging_th/2))])
+
+# Send traffic to trigger probing for both entries.
+send_udp hv1 vif1 00:00:00:00:10:00 00:00:00:00:10:2a 10.10.30.1 172.16.1.1
+send_udp6 hv1 vif1 00:00:00:00:10:00 00:00:00:00:10:2a fd30::1 fd55::1
+
+# Verify ARP/ND probes use the router port's (only) address as the source.
+dump_arp 1 00:00:00:00:10:00 00:00:00:00:10:1a 10.10.10.1 10.10.20.100 00:00:00:00:10:1a > expected
+OVN_CHECK_PACKETS_CONTAIN([hv1/vif1-tx.pcap], [expected])
+
+dump_ns 00:00:00:00:10:1a 00:00:00:00:10:00 fd20::64 fd11::1 fd20::64 > expected_v6
+OVN_CHECK_PACKETS_CONTAIN([hv1/vif1-tx.pcap], [expected_v6])
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+OVN_FOR_EACH_NORTHD([
 AT_SETUP([MAC binding aging - probing unicast to broadcast transition])
 CHECK_SCAPY
 ovn_start
@@ -39171,16 +39252,27 @@ OVS_WAIT_UNTIL([test $(fetch_column Mac_Binding timestamp ip=\"fd11::65\") -gt $
 # while the rows are still the original ones (same UUID, never re-created).
 dump_arp 1 00:00:00:00:10:00 00:00:00:00:10:1b 10.10.10.1 10.10.10.101 00:00:00:00:10:1b > ucast_v4.pkt
 dump_ns 00:00:00:00:10:1b 00:00:00:00:10:00 fd11::65 fd11::1 fd11::65 > ucast_v6.pkt
+
+v4_done=
+v6_done=
 OVS_WAIT_UNTIL([
     send_udp hv1 vif1 00:00:00:00:10:00 00:00:00:00:10:2a 10.10.10.101 42.42.42.100
     send_udp6 hv1 vif1 00:00:00:00:10:00 00:00:00:00:10:2a fd11::65 fd12::100
-    test "$(fetch_column Mac_Binding _uuid ip=10.10.10.101)" = "$v4_uuid" && \
-    test "$(fetch_column Mac_Binding _uuid ip=\"fd11::65\")" = "$v6_uuid" && \
-    test $($PYTHON "$ovs_srcdir/utilities/ovs-pcap.in" hv1/vif1-tx.pcap | \
-           grep -Fc "$(cat ucast_v4.pkt)") -ge 4 && \
-    test $($PYTHON "$ovs_srcdir/utilities/ovs-pcap.in" hv1/vif1-tx.pcap | \
-           grep -Fc "$(cat ucast_v6.pkt)") -ge 4])
-
+    new_v4_uuid="$(fetch_column Mac_Binding _uuid ip=10.10.10.101)"
+    v4_count=$($PYTHON "$ovs_srcdir/utilities/ovs-pcap.in" hv1/vif1-tx.pcap | \
+            grep -Fc "$(cat ucast_v4.pkt)")
+    new_v6_uuid="$(fetch_column Mac_Binding _uuid ip=\"fd11::65\")"
+    v6_count=$($PYTHON "$ovs_srcdir/utilities/ovs-pcap.in" hv1/vif1-tx.pcap | \
+            grep -Fc "$(cat ucast_v6.pkt)")
+    echo "v4_count=$v4_count new_v4_uuid=$new_v4_uuid"
+    echo "v6_count=$v6_count new_v6_uuid=$new_v6_uuid"
+    if test -z "$v4_done" && test "$new_v4_uuid" = "$v4_uuid" && test $v4_count -ge 4; then
+        v4_done=1
+    fi
+    if test -z "$v6_done" && test "$new_v6_uuid" = "$v6_uuid" && test $v6_count -ge 4; then
+        v6_done=1
+    fi
+    test -n "$v4_done" && test -n "$v6_done"])
 OVN_CLEANUP([hv1])
 AT_CLEANUP
 ])
@@ -43629,6 +43721,64 @@ ignored_dp=ls0])
 AT_CLEANUP
 ])
 
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([Port claimed outside of binding does not stay postponed])
+AT_KEYWORDS([claim postpone])
+ovn_start
+
+check ovn-nbctl ls-add ls0
+check ovn-nbctl lsp-add ls0 lsp0
+
+net_add n1
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+# A chassis that is not running ovn-controller, so that nothing releases or
+# claims the ports bound to it.
+check ovn-sbctl chassis-add fake geneve 192.168.0.100
+hv1_uuid=$(fetch_column Chassis _uuid name=hv1)
+fake_uuid=$(fetch_column Chassis _uuid name=fake)
+
+as hv1 check ovn-appctl -t ovn-controller vlog/set binding:file:dbg
+as hv1 check ovs-vsctl add-port br-int vif -- \
+    set Interface vif external_ids:iface-id=lsp0
+wait_for_ports_up lsp0
+pb_uuid=$(fetch_column Port_Binding _uuid logical_port=lsp0)
+
+# Bind lsp0 to the other chassis shortly after hv1 claimed it, so that hv1
+# postpones claiming it back.  If hv1 was too late to postpone, it claims
+# lsp0 back right away, so just try again.
+OVS_WAIT_UNTIL([
+    check ovn-sbctl set Port_Binding $pb_uuid chassis=$fake_uuid
+    sleep 0.1
+    grep -q "Postponed claim on logical port lsp0" hv1/ovn-controller.log
+])
+
+# Bind lsp0 back to hv1 without going through binding, as if-status does
+# once the claim threshold has passed.  hv1 sees lsp0 bound to itself, so
+# the claim is complete.
+sleep_controller hv1
+check ovn-sbctl set Port_Binding $pb_uuid chassis=$hv1_uuid
+wake_up_controller hv1
+wait_column "$hv1_uuid" Port_Binding chassis logical_port=lsp0
+check ovn-nbctl --wait=hv sync
+
+# lsp0 must not stay postponed, otherwise it is processed again on every
+# engine run.
+as hv1 check ovn-appctl -t ovn-controller vlog/set inc_proc_eng:file:dbg
+check ovn-nbctl --wait=hv sync
+check ovn-nbctl --wait=hv sync
+as hv1 check ovn-appctl -t ovn-controller vlog/set inc_proc_eng:file:info
+AT_CHECK([grep -c "node: postponed_ports, old_state Stale, new_state Updated" \
+    hv1/ovn-controller.log], [1], [0
+])
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+
 dnl This test checks that the megaflows translated by ovs-vswitchd
 dnl don't match on IPv6 source and destination addresses for
 dnl simple switching.
@@ -44204,6 +44354,50 @@ as hv2
 OVS_APP_EXIT_AND_WAIT([ovn-controller])
 wake_up_ovs hv2
 OVS_APP_EXIT_AND_WAIT([ovs-vswitchd])
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - vif-plug provider returns false])
+AT_KEYWORDS([vif-plug])
+
+ovn_start
+
+net_add n1
+sim_add hv1
+ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+check ovn-nbctl ls-add lsw0
+
+check ovn-nbctl lsp-add lsw0 lsp1
+check ovn-nbctl lsp-set-addresses lsp1 "f0:00:00:00:00:01 172.16.0.101"
+
+# Ask the dummy provider to signal "not ready" from its prepare callback.
+# ovn-controller must defer plugging and keep running instead of crashing.
+check ovn-nbctl lsp-set-options lsp1 \
+    requested-chassis=hv1 \
+    vif-plug-type=dummy \
+    vif-plug-dummy-return-false=true
+
+OVS_WAIT_UNTIL([
+    grep -q "Not plugging/updating lport lsp1 on direction from VIF plug provider." hv1/ovn-controller.log
+])
+
+# The controller must still be alive and the port must not be plugged.
+AT_CHECK([as hv1 ovs-appctl -t ovn-controller version >/dev/null], [0], [], [ignore])
+AT_CHECK([as hv1 ovs-vsctl get Interface lsp1 _uuid], [1], [], [ignore])
+
+# Once the provider is ready again, the port gets plugged.
+check ovn-nbctl lsp-set-options lsp1 \
+    requested-chassis=hv1 \
+    vif-plug-type=dummy
+
+OVS_WAIT_UNTIL([
+    as hv1 ovs-vsctl get Interface lsp1 _uuid >/dev/null 2>&1
+])
 
 OVN_CLEANUP([hv1])
 AT_CLEANUP
@@ -47520,6 +47714,15 @@ AT_CHECK([ovs-ofctl dump-flows br-int table=OFTABLE_CHK_OUT_PORT_SEC | ofctl_str
  table=OFTABLE_CHK_OUT_PORT_SEC, priority=95,ipv6,reg15=0x1,metadata=0x1,dl_dst=00:00:00:00:10:01,ipv6_dst=ff00::/8 actions=load:0->NXM_NX_REG10[[12]]
 ])
 
+
+AS_BOX([With IPv4-only port security])
+for entry in "00:00:00:00:10:01 192.168.10.1" \
+             "VRRPv3 00:00:00:00:10:01 00:00:5e:00:01:05 192.168.10.1"; do
+    check ovn-nbctl --wait=hv lsp-set-port-security lsp1 "$entry"
+    AT_CHECK([ovs-ofctl dump-flows br-int table=OFTABLE_CHK_IN_PORT_SEC_ND],
+             [0], [stdout])
+    AT_CHECK([grep 'priority=90,icmp6,' stdout], [1])
+done
 
 AS_BOX([With MAC only port security, VRRPv3=any])
 reset_pcap_and_expected

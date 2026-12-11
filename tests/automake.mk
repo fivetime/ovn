@@ -47,7 +47,9 @@ TESTSUITE_AT = \
 	tests/ovn-vif-plug.at \
 	tests/ovn-util.at \
 	tests/ovn-br-controller.at \
-	tests/ovn-inc-proc-graph-dump.at
+	tests/ovn-inc-proc-eng.at \
+	tests/ovn-inc-proc-graph-dump.at \
+	tests/ovn-ctl.at
 
 SYSTEM_DPDK_TESTSUITE_AT = \
 	tests/system-dpdk-testsuite.at \
@@ -97,7 +99,8 @@ AUTOTEST_PATH = $(ovs_builddir)/utilities:$(ovs_builddir)/vswitchd:$(ovs_builddi
 export ovs_srcdir
 export ovs_builddir
 
-check-local:
+check-local: $(TESTSUITE) utilities/ovn-lib utilities/ovn-tmpfiles.conf \
+			 utilities/ovn-sysusers.conf
 	set $(SHELL) '$(TESTSUITE)' -C tests AUTOTEST_PATH=$(AUTOTEST_PATH); \
 	"$$@" $(TESTSUITEFLAGS) || \
 	(test -z "$$(find $(TESTSUITE_DIR) -name 'sanitizers.*')" && \
@@ -280,6 +283,7 @@ tests_ovstest_SOURCES = \
 	tests/test-utils.c \
 	tests/test-utils.h \
 	tests/test-ovn.c \
+	tests/test-inc-proc-eng.c \
 	tests/test-sparse-array.c \
 	tests/test-spsc-ring.c \
 	tests/test-vector.c \
@@ -291,9 +295,23 @@ tests_ovstest_SOURCES = \
 	northd/test-ipam.c
 
 if HAVE_NETLINK
+# Keep the calls that --wrap needs to redirect visible to the linker.
+# https://sourceware.org/pipermail/binutils-cvs/2022-May/058896.html
+tests_ovstest_CFLAGS = $(AM_CFLAGS)
+$(tests_ovstest_OBJECTS): private override CFLAGS += -fno-lto
+
+# Script Netlink operations and observe retry scheduling only in ovstest.
+tests_ovstest_LDFLAGS = $(AM_LDFLAGS) \
+	-Wl,--wrap=nl_dump_start \
+	-Wl,--wrap=nl_dump_next \
+	-Wl,--wrap=nl_dump_done \
+	-Wl,--wrap=nl_transact \
+	-Wl,--wrap=poll_timer_wait_until_at
+
 tests_ovstest_SOURCES += \
 	controller/host-if-monitor.c \
 	controller/host-if-monitor.h \
+	controller/neighbor-exchange.c \
 	controller/neighbor-exchange-netlink.c \
 	controller/neighbor-exchange-netlink.h \
 	controller/nexthop-exchange.c \

@@ -750,7 +750,8 @@ check_row_count Chassis 1 name=hv1 other_config:ct-state-save="true"
 
 # Check the features reported by northd without features that are detected from ovs.
 AT_CHECK([as northd ovn-appctl -t ovn-northd debug/chassis-features-list | sort | \
-          grep -v "sample_with_reg" | grep -v "ct_label_flush"], [0], [dnl
+          grep -v "sample_with_reg" | grep -v "ct_label_flush" | \
+          grep -v "reg32"], [0], [dnl
 ct_commit_nat_v2: true
 ct_commit_to_zone: true
 ct_next_zone: true
@@ -3086,6 +3087,44 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - released untracked port is set down])
+ovn_start
+
+net_add n1
+sim_add hv1
+as hv1
+ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lsp-add sw0 sw0-p1 -- lsp-set-addresses sw0-p1 \
+"00:00:00:00:00:01 10.0.0.1"
+check ovs-vsctl -- add-port br-int hv1-vif1 -- \
+    set interface hv1-vif1 external-ids:iface-id=sw0-p1
+wait_for_ports_up sw0-p1
+
+# Stop ovn-controller without releasing anything (as after a crash), remove
+# the VIF while it is stopped (the VM did not come back) and start it again.
+# The port is still bound to hv1 in the SB but this ovn-controller instance
+# never claimed it, so if-status does not track it.
+check ovn-appctl -t ovn-controller exit --restart
+check ovs-vsctl del-port br-int hv1-vif1
+start_daemon ovn-controller
+
+# The port must be released and set down.
+wait_row_count Port_Binding 1 logical_port=sw0-p1 'chassis=[[]]' 'up=false'
+wait_row_count nb:Logical_Switch_Port 1 name=sw0-p1 'up=false'
+
+# Adding the VIF back claims the port again as usual.
+check ovs-vsctl -- add-port br-int hv1-vif1 -- \
+    set interface hv1-vif1 external-ids:iface-id=sw0-p1
+wait_for_ports_up sw0-p1
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
 AT_SETUP([Encap enforce local_ip])
 ovn_start
 
@@ -3330,6 +3369,36 @@ check ovs-vsctl -- \
 
 OVS_WAIT_UNTIL([test $(grep -c 'connecting to switch: "tcp:127.0.0.1:1235"' hv1/ovn-controller.log) = 4])
 OVS_WAIT_UNTIL([grep -q 'tcp:127.0.0.1:1235: connected' hv1/ovn-controller.log])
+
+check ovs-vsctl remove open . external-ids ovn-bridge-remote
+
+check ovs-vsctl del-controller br-int
+
+# Configure a primary controller on br-int, the way a CMS would, and
+# point ovn-controller at it with a short inactivity probe interval.
+check_uuid ovs-vsctl --id=@c create controller target='"ptcp:1236"' type=primary \
+    -- set bridge br-int controller=@c
+check ovs-vsctl -- \
+    set open . external-ids:ovn-bridge-remote="tcp:127.0.0.1:1236" -- \
+    set open . external-ids:ovn-bridge-remote-probe-interval=1000
+
+OVS_WAIT_UNTIL([test $(grep -c 'connecting to switch: "tcp:127.0.0.1:1236"' hv1/ovn-controller.log) = 4])
+OVS_WAIT_UNTIL([grep -q 'tcp:127.0.0.1:1236: connected' hv1/ovn-controller.log])
+
+AT_CHECK([ovs-vsctl --column type --bare list controller], [0], [dnl
+primary
+])
+dnl Note: ovs-vswitchd reports is_connected=false for passive (ptcp:)
+dnl controller targets, so connection liveness is verified through the
+dnl ovn-controller logs and the programmed flows below.
+
+# Verify that flows are programmed through the primary connection.
+# Setting the first primary controller on br-int flushed the flow
+# tables, so any flow present now was programmed through the primary
+# connection.
+check ovn-nbctl --wait=hv sync
+OVS_WAIT_UNTIL([as hv1 ovs-ofctl dump-flows br-int table=OFTABLE_CT_ZONE_LOOKUP | \
+                grep -q 'priority=100,reg14=0x1'])
 
 OVN_CLEANUP([hv1])
 AT_CLEANUP
@@ -4518,5 +4587,57 @@ for hv in gw2 hv1; do
 done
 
 OVN_CLEANUP([gw1],[gw3],[hv2])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - remove encap from chassis add to other chassis])
+AT_KEYWORDS([ovn])
+ovn_start
+net_add n1
+
+sim_add hv1
+as hv1 check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.11
+
+sim_add hv2
+as hv2 check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.12
+
+as hv2
+OVS_WAIT_FOR_OUTPUT([ovs-vsctl find Interface type=geneve | grep -c _uuid], [0], [1
+])
+
+as hv1
+OVS_WAIT_FOR_OUTPUT([ovs-vsctl find Interface type=geneve | grep -c _uuid], [0], [1
+])
+wait_row_count Encap 4
+wait_row_count Chassis 2
+
+# Remove hv1's encap.
+as hv1 check ovs-vsctl remove Open_vSwitch . external-ids ovn-encap-ip="192.168.0.11"
+check ovn-nbctl --wait=sb sync
+
+# Make sure that hv1's chassis rec was deleted from sb.  And of course with
+# that its encaps too.
+OVS_WAIT_UNTIL([test $(ovn-sbctl --bare find Encap chassis_name=hv1 ip="192.168.0.11" | wc -l) -eq 0])
+wait_row_count Encap 0 chassis_name="hv1" ip="192.168.0.11"
+wait_row_count Chassis 0 name="hv1"
+OVS_WAIT_UNTIL([grep -q "No encap type and/or ip on chassis 'hv1'. Deleting chassis."  hv1/ovn-controller.log
+])
+
+# Assign hv1's old encap ip to hv2.  Verify it worked.
+as hv2 check ovs-vsctl set Open_vSwitch . external-ids:ovn-encap-ip="192.168.0.11"
+wait_row_count Encap 0 chassis_name="hv2" ip="192.168.0.12"
+wait_row_count Encap 2 chassis_name="hv2" ip="192.168.0.11"
+
+# Now give hv1 a new different encap ip.  Verify the chassis is back.
+as hv1 check ovs-vsctl set Open_vSwitch . external-ids:ovn-encap-ip="192.168.0.13"
+check ovn-nbctl --wait=hv sync
+wait_row_count Encap 2 chassis_name="hv1" ip="192.168.0.13"
+wait_row_count Chassis 1 name="hv1"
+
+OVN_CLEANUP([hv2], [hv1
+/No encap type and\/or ip on chassis 'hv1'. Deleting chassis/d])
 AT_CLEANUP
 ])

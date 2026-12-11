@@ -1014,6 +1014,31 @@
         </p>
       </column>
 
+      <column name="other_config"
+              key="dynamic-routing-fdb-ecmp-selection-fields"
+              type='{"type": "string"}'>
+        <p>
+          Only relevant if <ref column="other_config" key="dynamic-routing-vni"
+                                table="Logical_switch"/> is set to valid VNI.
+        </p>
+
+        <p>
+          A comma separated list of the fields that select the remote VTEP
+          for an EVPN FDB entry with more than one path (multi-homing), for
+          example <code>ip_proto,ip_src,ip_dst,tp_src,tp_dst</code>.  The
+          supported fields are the same as for the
+          <ref column="selection_fields" table="Logical_Router_Static_Route"/>
+          column of a static route.  <code>tp_src</code> and
+          <code>tp_dst</code> select the TCP, UDP and SCTP ports.  When set,
+          <code>ovn-controller</code> creates the OpenFlow select group of
+          the entry with the <code>hash</code> selection method on these
+          fields instead of <code>dp_hash</code>.  This lets a NIC offload
+          the group, because <code>hash</code> does not need a
+          recirculation.  If the list contains a field that is not
+          supported, OVN uses <code>dp_hash</code>.
+        </p>
+      </column>
+
       <column name="other_config" key="dynamic-routing-redistribute"
               type='{"type": "string"}'>
         <p>
@@ -2584,10 +2609,56 @@
       </p>
     </column>
 
+    <group title="Load Balancing on Logical Routers">
+      <p>
+        A load balancer associated with a logical router (see the
+        <ref column="load_balancer" table="Logical_Router"/> and
+        <ref column="load_balancer_group" table="Logical_Router"/> columns of
+        the <ref table="Logical_Router"/> table) DNATs requests to its VIPs in
+        the router's ingress pipeline and un-DNATs the replies from its
+        backends in the router's egress pipeline.  Both use connection
+        tracking, so a request and its replies must pass the router on the
+        same chassis.  How that is ensured depends on the router:
+      </p>
+
+      <ul>
+        <li>
+          A gateway router is bound to one chassis, so all of its traffic
+          passes that chassis.
+        </li>
+
+        <li>
+          On a distributed router with a distributed gateway port (DGP),
+          traffic through the DGP is load balanced and un-DNATed on the
+          gateway chassis of the DGP, unless the load balancer sets
+          <ref column="options" key="distributed"/>.  See the
+          <ref column="load_balancer" table="Logical_Router"/> column for
+          routers with more than one DGP.
+        </li>
+
+        <li>
+          A distributed router without a DGP load balances requests on the
+          chassis where they enter the router, and un-DNATs replies on the
+          chassis where they re-enter it.  OVN does not make sure that this
+          is the same chassis: the CMS must, through its logical topology.
+          For example, a downstream router can translate the source of the
+          requests with a distributed NAT rule (see the
+          <ref column="logical_port" table="NAT"/> and
+          <ref column="external_mac" table="NAT"/> columns of the
+          <ref table="NAT"/> table), so that the replies are only routed to
+          the chassis of that NAT rule's logical port.  Replies that re-enter
+          the router on another chassis are not un-DNATed, and leave it with
+          the backend's address as their source.
+        </li>
+      </ul>
+    </group>
+
     <group title="Health Checks">
       <p>
         OVN supports health checks for load balancer endpoints. When health
-        checks are enabled, the load balancer uses only healthy endpoints.
+        checks are enabled, the load balancer uses only healthy endpoints,
+        unless <ref table="Load_Balancer_Health_Check" column="options"
+        key="fail_open"/> is enabled and no endpoint is healthy.
       </p>
 
       <p>
@@ -2638,6 +2709,30 @@
           For IPv6 IP to port mappings might be defined as
           <code>[2001::1]</code>=<code>sw0-p1:[2002::1]</code>.
           Remote endpoint: same as for IP.
+        </p>
+
+        <p>
+          By default, health checks are sent to the endpoint's port using the
+          load balancer's <ref column="protocol"/>.  Both can be overridden
+          per endpoint by adding them after the source IP:
+          <code>port_name:source_ip:protocol:port</code>, optionally
+          followed by <code>:<var>target_zone_name</var></code>
+          for a remote endpoint.  <var>protocol</var> is either
+          <code>tcp</code> or <code>udp</code> and <var>port</var> is in
+          the range 1 to 65535.  Either of them may be left empty to keep
+          its default.  An endpoint whose health check protocol or port is
+          invalid is not monitored.
+        </p>
+
+        <p>
+          For example, <code>10.0.0.4</code>=
+          <code>sw0-p1:10.0.0.2:udp:8081</code> probes the endpoint
+          <code>10.0.0.4</code> of a TCP load balancer with UDP health checks
+          to port <code>8081</code>,
+          <code>sw0-p1:10.0.0.2::8081:az1</code> probes the remote endpoint
+          with the load balancer's protocol on port <code>8081</code>, and
+          <code>sw0-p1:[2002::1]:udp:8081</code> is the IPv6 equivalent of
+          the first example.
         </p>
       </column>
     </group>
@@ -2911,6 +3006,29 @@ or
       <column name="options" key="failure_count" type='{"type": "integer"}'>
         The number of failure checks after which the endpoint is considered
         offline.
+      </column>
+
+      <column name="options" key="fail_open" type='{"type": "boolean"}'>
+        <p>
+          If set to <code>true</code> and none of the VIP's endpoints is
+          healthy, traffic is load balanced across all the endpoints that
+          have health checks configured, instead of being dropped or
+          rejected.  In that case this option takes precedence over the
+          <ref table="Load_Balancer" column="options" key="reject"/> option.
+          As soon as at least one endpoint is healthy again, only the
+          healthy endpoints are used.
+        </p>
+
+        <p>
+          A newly added endpoint is considered offline until its first
+          health check succeeds.  Therefore, when all the endpoints of a VIP
+          are new, traffic is load balanced across all of them until the
+          first health check succeeds.
+        </p>
+
+        <p>
+          The default is <code>false</code>.
+        </p>
       </column>
     </group>
 
@@ -3289,6 +3407,10 @@ or
       balancer in scenarios with DGPs associated with different gateway chassis
       (e.g. ECMP routes), consider using the <code>use_stateless_nat</code>
       option to <code>true</code> in the load balancer options column.
+      Load balancers also work on distributed routers without a DGP, if the
+      CMS makes sure that the replies re-enter the router on the chassis that
+      load balanced the request.  See ``Load Balancing on Logical Routers''
+      in the <ref table="Load_Balancer"/> table.
     </column>
 
     <column name="load_balancer_group">
@@ -3382,6 +3504,18 @@ or
           a gateway specific set of IP addresses. This option may have exactly
           one IPv4 and/or one IPv6 address on it, separated by a space
           character.
+        </p>
+
+        <p>
+          A set of IP addresses is also honored on distributed routers
+          with one or more distributed gateway ports.  In that case the
+          SNAT is applied on the chassis where the gateway port is
+          resident, consistent with how regular SNAT entries are handled
+          for such routers.  This is useful, for example, when a load
+          balancer backend reachable through the gateway port connects to
+          its own VIP: without the forced SNAT the un-SNATed reply would
+          arrive at the backend with identical source and destination
+          addresses and be discarded as a martian packet.
         </p>
 
         <p>
@@ -3730,6 +3864,28 @@ or
         </p>
       </column>
 
+      <column name="options" key="dynamic-routing-ecmp-selection-fields"
+              type='{"type": "string"}'>
+        <p>
+          Only relevant if <ref column="options" key="dynamic-routing"/>
+          is set to <code>true</code>.
+        </p>
+
+        <p>
+          A comma separated list of the fields that select the nexthop of an
+          ECMP group of learned routes, for example
+          <code>ip_proto,ip_src,ip_dst,tp_src,tp_dst</code>.  The supported
+          fields and their meaning are the same as for the
+          <ref column="selection_fields" table="Logical_Router_Static_Route"/>
+          column of a static route.  When set, the ECMP groups of learned
+          routes use the <code>hash</code> selection method on these fields
+          instead of <code>dp_hash</code>.  This lets a NIC offload the
+          group, because <code>hash</code> does not need a recirculation.
+          If the list contains a field that is not supported, OVN uses
+          <code>dp_hash</code>.
+        </p>
+      </column>
+
       <column name="options" key="dynamic-routing-v4-prefix-nexthop"
               type='{"type": "string"}'>
         <p>
@@ -3984,6 +4140,18 @@ or
         <code>to-lport</code> mirrors the packets coming into logical port.
         <code>from-lport</code> mirrors the packets going out of logical port.
         <code>both</code> mirrors for both directions.
+      </p>
+
+      <p>
+        For mirrors of <var>type</var> <code>lport</code>, mirroring is
+        done as close to the interface as possible, so that the mirror
+        shows the traffic that is really present on that interface.
+        Packets coming into the logical port (<code>to-lport</code>) are
+        mirrored in the last egress table, that is, after ACLs, load
+        balancing and port security have already been applied.  Packets
+        going out of the logical port (<code>from-lport</code>) are
+        mirrored the other way around, in the first ingress table, before
+        any of those are applied.
       </p>
     </column>
 
@@ -5346,7 +5514,7 @@ or
       column="action"/> column for the highest-<ref column="priority"/>
       matching row in this table determines a packet's treatment.  If no row
       matches, packets are allowed by default. (Default-deny treatment is
-      possible: add a rule with <ref column="priority"/> 0, <code>1</code> as
+      possible: add a rule with <ref column="priority"/> 1, <code>1</code> as
       <ref column="match"/>, and <code>drop</code> as <ref column="action"/>.)
     </p>
 
@@ -5394,8 +5562,7 @@ or
         </li>
 
         <li>
-          <code>reroute</code>: Reroute packet to <ref column="nexthop"/> or
-          <ref column="nexthops"/>.
+          <code>reroute</code>: Reroute packet to <ref column="nexthops"/>
         </li>
 
         <li>
@@ -5672,6 +5839,13 @@ or
       The NAT rule's priority.  Rules with numerically higher priority
       take precedence over those with lower.  The priority is taken into
       account only if the <code>match</code> is defined.
+    </column>
+
+    <column name="name">
+      An optional name for identifying this NAT. Note that unlike many names
+      in the database, there is no constraint that requires NAT names to be
+      unique. It is up to the database user to ensure that, if desired, there
+      is no name collision between NATs.
     </column>
 
     <column name="options" key="stateless">

@@ -34,8 +34,9 @@ routes_table_sync(
     struct hmap *parsed_routes_out);
 
 enum engine_input_handler_result
-learned_route_sync_northd_change_handler(struct engine_node *node,
-                                         void *data_ OVS_UNUSED)
+learned_route_sync_northd_change_handler(
+    const struct engine_context *eng_ctx OVS_UNUSED,
+    struct engine_node *node, void *data_ OVS_UNUSED)
 {
     struct northd_data *northd_data = engine_get_input_data("northd", node);
     if (!northd_has_tracked_data(&northd_data->trk_data)) {
@@ -120,7 +121,8 @@ en_learned_route_sync_clear_tracked_data(void *data)
 }
 
 enum engine_node_state
-en_learned_route_sync_run(struct engine_node *node, void *data)
+en_learned_route_sync_run(const struct engine_context *eng_ctx OVS_UNUSED,
+                          struct engine_node *node, void *data)
 {
     routes_sync_clear(data);
 
@@ -140,7 +142,6 @@ en_learned_route_sync_run(struct engine_node *node, void *data)
 
 static struct parsed_route *
 parse_route_from_sbrec_route(struct hmap *parsed_routes_out,
-                             const struct hmap *lr_ports,
                              const struct hmap *lr_datapaths,
                              const struct sbrec_learned_route *route)
 {
@@ -186,7 +187,7 @@ parse_route_from_sbrec_route(struct hmap *parsed_routes_out,
     /* Verify that ip_prefix and nexthop are on the same network. */
     const char *lrp_addr_s = NULL;
     struct ovn_port *out_port = NULL;
-    if (!find_route_outport(lr_ports, route->logical_port->logical_port,
+    if (!find_route_outport(od, route->logical_port->logical_port,
                             "static route", route->ip_prefix, route->nexthop,
                             IN6_IS_ADDR_V4MAPPED(nexthop),
                             true,
@@ -199,10 +200,25 @@ parse_route_from_sbrec_route(struct hmap *parsed_routes_out,
         return NULL;
     }
 
-    return parsed_route_add(od, nexthop, &prefix, plen, false, lrp_addr_s,
-                            out_port, 0, false, false, false, NULL,
-                            ROUTE_SOURCE_LEARNED, true, &route->header_, NULL,
-                            parsed_routes_out);
+    struct sset ecmp_selection_fields =
+        SSET_INITIALIZER(&ecmp_selection_fields);
+    const char *fields_s = smap_get(&od->nbr->options,
+                                    "dynamic-routing-ecmp-selection-fields");
+    if (fields_s && !ovn_ecmp_selection_fields_parse(fields_s,
+                                                     &ecmp_selection_fields)) {
+        static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
+        VLOG_WARN_RL(&rl, "bad 'dynamic-routing-ecmp-selection-fields' %s "
+                     "on router %s, using the default selection method",
+                     fields_s, od->nbr->name);
+    }
+
+    struct parsed_route *pr =
+        parsed_route_add(od, nexthop, &prefix, plen, false, lrp_addr_s,
+                         out_port, 0, false, false, false,
+                         &ecmp_selection_fields, ROUTE_SOURCE_LEARNED, true,
+                         &route->header_, NULL, parsed_routes_out);
+    sset_destroy(&ecmp_selection_fields);
+    return pr;
 }
 
 static void
@@ -221,7 +237,7 @@ routes_table_sync(
             sbrec_learned_route_delete(sb_route);
             continue;
         }
-        parse_route_from_sbrec_route(parsed_routes_out, lr_ports,
+        parse_route_from_sbrec_route(parsed_routes_out,
                                      &lr_datapaths->datapaths,
                                      sb_route);
 
@@ -237,8 +253,9 @@ find_learned_route(const struct sbrec_learned_route *learned_route,
 }
 
 enum engine_input_handler_result
-learned_route_sync_sb_learned_route_change_handler(struct engine_node *node,
-                                                   void *data_)
+learned_route_sync_sb_learned_route_change_handler(
+    const struct engine_context *eng_ctx OVS_UNUSED,
+    struct engine_node *node, void *data_)
 {
     struct learned_route_sync_data *data = data_;
     data->tracked = true;
@@ -257,8 +274,8 @@ learned_route_sync_sb_learned_route_change_handler(struct engine_node *node,
 
         if (sbrec_learned_route_is_new(changed_route)) {
             struct parsed_route *route = parse_route_from_sbrec_route(
-                &data->parsed_routes, &northd_data->lr_ports,
-                &northd_data->lr_datapaths.datapaths, changed_route);
+                &data->parsed_routes, &northd_data->lr_datapaths.datapaths,
+                changed_route);
             if (route) {
                 hmapx_add(&data->trk_data.trk_created_parsed_route, route);
                 continue;

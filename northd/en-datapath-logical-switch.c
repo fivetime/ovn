@@ -173,6 +173,25 @@ gather_external_ids(const struct nbrec_logical_switch *nbs,
             smap_add(external_ids, "dynamic-routing-redistribute",
                      redistribute);
         }
+
+        const char *fdb_ecmp_fields =
+            smap_get(&nbs->other_config,
+                     "dynamic-routing-fdb-ecmp-selection-fields");
+        if (fdb_ecmp_fields) {
+            struct sset fields = SSET_INITIALIZER(&fields);
+            if (ovn_ecmp_selection_fields_parse(fdb_ecmp_fields, &fields)) {
+                smap_add(external_ids,
+                         "dynamic-routing-fdb-ecmp-selection-fields",
+                         fdb_ecmp_fields);
+            } else {
+                static struct vlog_rate_limit rl =
+                    VLOG_RATE_LIMIT_INIT(5, 1);
+                VLOG_WARN_RL(&rl, "bad 'dynamic-routing-fdb-ecmp-selection-"
+                             "fields' %s on switch %s, using the default "
+                             "selection method", fdb_ecmp_fields, nbs->name);
+            }
+            sset_destroy(&fields);
+        }
     }
 
     /* For backwards-compatibility, also store the NB UUID in
@@ -203,7 +222,9 @@ datapath_unsynced_new_logical_switch_handler(
 }
 
 enum engine_input_handler_result
-datapath_logical_switch_handler(struct engine_node *node, void *data)
+datapath_logical_switch_handler(
+    const struct engine_context *eng_ctx OVS_UNUSED,
+    struct engine_node *node, void *data)
 {
     const struct nbrec_logical_switch_table *nb_ls_table =
         EN_OVSDB_GET(engine_get_input("NB_logical_switch", node));
@@ -268,7 +289,8 @@ en_datapath_logical_switch_clear_tracked_data(void *data)
 }
 
 enum engine_node_state
-en_datapath_logical_switch_run(struct engine_node *node , void *data)
+en_datapath_logical_switch_run(const struct engine_context *eng_ctx OVS_UNUSED,
+                               struct engine_node *node, void *data)
 {
     const struct nbrec_logical_switch_table *nb_ls_table =
         EN_OVSDB_GET(engine_get_input("NB_logical_switch", node));
@@ -367,7 +389,9 @@ synced_logical_switch_alloc(const struct ovn_synced_datapath *sdp)
 }
 
 enum engine_node_state
-en_datapath_synced_logical_switch_run(struct engine_node *node , void *data)
+en_datapath_synced_logical_switch_run(
+    const struct engine_context *eng_ctx OVS_UNUSED,
+    struct engine_node *node, void *data)
 {
     const struct all_synced_datapaths *all_dps =
         engine_get_input_data("datapath_sync", node);
@@ -407,7 +431,8 @@ en_datapath_synced_logical_switch_clear_tracked_data(void *data)
 
 enum engine_input_handler_result
 en_datapath_synced_logical_switch_datapath_sync_handler(
-        struct engine_node *node, void *data)
+    const struct engine_context *eng_ctx OVS_UNUSED,
+    struct engine_node *node, void *data)
 {
     const struct all_synced_datapaths *all_dps =
         engine_get_input_data("datapath_sync", node);

@@ -484,10 +484,11 @@ Policy commands:\n\
 NAT commands:\n\
   [--may-exist] [--stateless] [--portrange] [--add-route]\n\
   [--gateway-port=GATEWAY_PORT] [--priority=PRIORITY] [--match=MATCH]\n\
+  [--name=NAME]\n\
   lr-nat-add ROUTER TYPE EXTERNAL_IP LOGICAL_IP\n\
              [LOGICAL_PORT EXTERNAL_MAC] [EXTERNAL_PORT_RANGE]\n\
                             add a NAT to ROUTER\n\
-  [--if-exists] [--match=MATCH]\n\
+  [--if-exists] [--match=MATCH] [--name=NAME]\n\
   lr-nat-del ROUTER [TYPE [IP] [GATEWAY_PORT]]\n\
                             remove NATs from ROUTER\n\
   lr-nat-list ROUTER        print NATs for ROUTER\n\
@@ -4663,6 +4664,12 @@ nbctl_lr_policy_add(struct ctl_context *ctx)
         ctx->error = error;
         return;
     }
+
+    if (priority == 0) {
+        ctl_error(ctx, "Priority 0 is not allowed for logical router "
+                  "policies");
+        return;
+    }
     const char *action = ctx->argv[4];
     struct vector nexthops = VECTOR_EMPTY_INITIALIZER(char *);
     const struct nbrec_bfd **bfd_sessions = NULL;
@@ -4922,6 +4929,7 @@ nbctl_lr_policy_del(struct ctl_context *ctx)
 
     int64_t priority = 0;
     struct uuid uuid_from_cmd;
+    bool if_exists = shash_find(&ctx->options, "--if-exists");
 
     /* An uuid is specified, delete the policy with uuid only */
     if (ctx->argc == 3 && uuid_from_string(&uuid_from_cmd, ctx->argv[2])) {
@@ -4934,7 +4942,7 @@ nbctl_lr_policy_del(struct ctl_context *ctx)
             }
         }
 
-        if (!shash_find(&ctx->options, "--if-exists")) {
+        if (!if_exists) {
             ctl_error(ctx, "Logical router policy uuid is not found.");
         }
 
@@ -4951,16 +4959,24 @@ nbctl_lr_policy_del(struct ctl_context *ctx)
 
     char *match = (ctx->argc == 4) ? ctx->argv[3] : NULL;
 
+    bool removed = false;
     for (int i = 0; i < lr->n_policies; i++) {
         struct nbrec_logical_router_policy *policy = lr->policies[i];
 
         /* Delete policies selected by chain, priority (if set),
            match (if set). Sure, at least one option is set here */
         if ((!priority || priority == policy->priority)
-            && (!strcmp(chain, string_ptr(policy->chain)))
+            && (!*chain || !strcmp(chain, string_ptr(policy->chain)))
             && (!match || !strcmp(match, policy->match))) {
             nbrec_logical_router_update_policies_delvalue(lr, policy);
+            removed = true;
         }
+    }
+
+    if (!removed && !if_exists) {
+        ctl_error(ctx, "No matching logical router policies found "
+                  "(match: %s, priority %"PRId64", chain %s)",
+                  match ? match : "None", priority, *chain ? chain : "None");
     }
 }
 
@@ -5079,15 +5095,16 @@ nbctl_lr_policy_list(struct ctl_context *ctx)
        Note that at this point policies are sorted out by chain names too.
     */
     char *chain_current;
+    char *chain_prev = NULL;
     int  print_chain_head = (n_policies
                              && policies[n_policies - 1].chain[0]);
 
     for (int i = 0; i < n_policies; i++) {
+        chain_current = policies[i].chain;
         /* Print chain heading */
         if (print_chain_head
-            && (i == 0
-                || strcmp(chain_current, policies[i].chain))) {
-            chain_current = policies[i].chain;
+            && (!chain_prev || strcmp(chain_prev, chain_current))) {
+            chain_prev = policies[i].chain;
             if (*chain_current) {
                 ds_put_format(&ctx->output, "\nChain %s:\n", chain_current);
             } else {
@@ -5648,6 +5665,7 @@ nbctl_pre_lr_nat_add(struct ctl_context *ctx)
     ovsdb_idl_add_column(ctx->idl, &nbrec_nat_col_match);
     ovsdb_idl_add_column(ctx->idl, &nbrec_nat_col_priority);
     ovsdb_idl_add_column(ctx->idl, &nbrec_nat_col_options);
+    ovsdb_idl_add_column(ctx->idl, &nbrec_nat_col_name);
 
     ovsdb_idl_add_column(ctx->idl, &nbrec_logical_router_port_col_name);
     ovsdb_idl_add_column(ctx->idl, &nbrec_logical_router_port_col_mac);
@@ -5669,6 +5687,7 @@ nbctl_lr_nat_add(struct ctl_context *ctx)
     char *new_external_ip = NULL;
     bool is_portrange = shash_find(&ctx->options, "--portrange") != NULL;
     bool add_route = shash_find(&ctx->options, "--add-route") != NULL;
+    const char *name = shash_find_data(&ctx->options, "--name");
 
     char *error = lr_by_name_or_uuid(ctx, ctx->argv[1], true, &lr);
     if (error) {
@@ -5892,6 +5911,9 @@ nbctl_lr_nat_add(struct ctl_context *ctx)
                                 nbrec_nat_set_match(nat, match);
                                 nbrec_nat_set_priority(nat, priority);
                             }
+                            if (name) {
+                                nbrec_nat_set_name(nat, name);
+                            }
                             should_return = true;
                         } else {
                             ctl_error(ctx, "%s, %s: a NAT with this "
@@ -5970,6 +5992,10 @@ nbctl_lr_nat_add(struct ctl_context *ctx)
         nbrec_nat_set_priority(nat, priority);
     }
 
+    if (name) {
+        nbrec_nat_set_name(nat, name);
+    }
+
     smap_destroy(&nat_options);
 
     /* Insert the NAT into the logical router. */
@@ -5991,6 +6017,7 @@ nbctl_pre_lr_nat_del(struct ctl_context *ctx)
     ovsdb_idl_add_column(ctx->idl, &nbrec_nat_col_external_ip);
     ovsdb_idl_add_column(ctx->idl, &nbrec_nat_col_gateway_port);
     ovsdb_idl_add_column(ctx->idl, &nbrec_nat_col_match);
+    ovsdb_idl_add_column(ctx->idl, &nbrec_nat_col_name);
 
     ovsdb_idl_add_column(ctx->idl, &nbrec_logical_router_port_col_name);
 }
@@ -5999,26 +6026,16 @@ static size_t
 lr_nat_del_matching(const struct nbrec_logical_router *lr, const char *type,
                     const char *ip,
                     const struct nbrec_logical_router_port *dgw_port,
-                    const char *match, bool is_snat)
+                    const char *match, const char *name, bool is_snat)
 {
     size_t n_deleted = 0;
 
     for (size_t i = 0; i < lr->n_nat; i++) {
         struct nbrec_nat *nat = lr->nat[i];
-        char *old_ip = normalize_prefix_str(is_snat
-                                            ? nat->logical_ip
-                                            : nat->external_ip);
-        if (!old_ip) {
-            continue;
-        }
 
         bool delete = true;
 
         if (type && strcmp(type, nat->type)) {
-            delete = false;
-        }
-
-        if (ip && strcmp(ip, old_ip)) {
             delete = false;
         }
 
@@ -6030,12 +6047,29 @@ lr_nat_del_matching(const struct nbrec_logical_router *lr, const char *type,
             delete = false;
         }
 
+        if (name && strcmp(name, nat->name)) {
+            delete = false;
+        }
+
+        if (ip) {
+            char *old_ip = normalize_prefix_str(is_snat
+                                                ? nat->logical_ip
+                                                : nat->external_ip);
+            if (!old_ip) {
+                continue;
+            }
+
+            if (strcmp(ip, old_ip)) {
+                delete = false;
+            }
+
+            free(old_ip);
+        }
+
         if (delete) {
             nbrec_logical_router_update_nat_delvalue(lr, nat);
             n_deleted++;
         }
-
-        free(old_ip);
     }
 
     return n_deleted;
@@ -6047,82 +6081,90 @@ nbctl_lr_nat_del(struct ctl_context *ctx)
     const struct nbrec_logical_router *lr = NULL;
     bool must_exist = !shash_find(&ctx->options, "--if-exists");
     const char *match = shash_find_data(&ctx->options, "--match");
+    const char *name = shash_find_data(&ctx->options, "--name");
     char *error = lr_by_name_or_uuid(ctx, ctx->argv[1], true, &lr);
     if (error) {
         ctx->error = error;
         return;
     }
 
-    if (ctx->argc == 2 && !match) {
+    if (ctx->argc == 2 && !match && !name) {
         /* If type, external_ip, logical_ip and match are not specified,
          * delete all NATs. */
+        if (!lr->n_nat && must_exist) {
+            ctl_error(ctx, "Logical router %s has no NATs", lr->name);
+            return;
+        }
         nbrec_logical_router_verify_nat(lr);
         nbrec_logical_router_set_nat(lr, NULL, 0);
         return;
     }
 
-    const char *nat_type = ctx->argv[2];
-    int is_snat = !strcmp("snat", nat_type);
-    if (strcmp(nat_type, "dnat") && strcmp(nat_type, "snat")
-            && strcmp(nat_type, "dnat_and_snat")) {
+    const char *nat_type = ctx->argc > 2 ? ctx->argv[2] : NULL;
+    bool is_snat = nat_type && !strcmp("snat", nat_type);
+    if (nat_type && strcmp(nat_type, "dnat")
+                 && strcmp(nat_type, "snat")
+                 && strcmp(nat_type, "dnat_and_snat")) {
         ctl_error(ctx, "%s: type must be one of \"dnat\", \"snat\" and "
                   "\"dnat_and_snat\".", nat_type);
         return;
     }
 
-    if (ctx->argc == 3) {
-        /*Deletes all NATs with the specified type. */
-        lr_nat_del_matching(lr, nat_type, NULL, NULL, match, is_snat);
-        return;
-    }
-
-    char *nat_ip = normalize_prefix_str(ctx->argv[3]);
+    char *nat_ip = NULL;
     const struct nbrec_logical_router_port *dgw_port = NULL;
-
-    if (ctx->argc == 4) {
-        if (!nat_ip) {
-            /* GATEWAY_PORT is assumed to be passed. */
+    if (ctx->argc > 3) {
+        nat_ip = normalize_prefix_str(ctx->argv[3]);
+        if (!nat_ip && ctx->argc == 4) {
             error = lrp_by_name_or_uuid(ctx, ctx->argv[3], true, &dgw_port);
             if (error) {
                 ctx->error = error;
                 return;
             }
         }
-
-        lr_nat_del_matching(lr, nat_type, nat_ip, dgw_port, match, is_snat);
-        goto cleanup;
     }
 
-    if (!nat_ip) {
-        ctl_error(ctx, "%s: Invalid IP address or CIDR", ctx->argv[3]);
-        return;
+    if (ctx->argc > 4) {
+        if (!nat_ip) {
+            ctl_error(ctx, "%s: Invalid IP address or CIDR", ctx->argv[3]);
+            return;
+        }
+        error = lrp_by_name_or_uuid(ctx, ctx->argv[4], true, &dgw_port);
+        if (error) {
+            ctx->error = error;
+            free(nat_ip);
+            return;
+        }
     }
 
-    error = lrp_by_name_or_uuid(ctx, ctx->argv[4], true, &dgw_port);
-    if (error) {
-        ctx->error = error;
-        goto cleanup;
-    }
-
-    size_t n_deleted = lr_nat_del_matching(lr, nat_type, nat_ip, dgw_port,
-                                           match, is_snat);
-    if (must_exist && !n_deleted) {
+    bool deleted = lr_nat_del_matching(lr, nat_type, nat_ip, dgw_port, match,
+                                       name, is_snat);
+    if (must_exist && !deleted) {
         struct ds ds = DS_EMPTY_INITIALIZER;
-        ds_put_format(&ds, "no matching NAT with the type (%s), %s (%s)",
-                      nat_type, is_snat ? "logical_ip" : "external_ip",
-                      nat_ip);
+        ds_put_cstr(&ds, "no matching NAT with the ");
+        if (nat_type) {
+            ds_put_format(&ds, "type (%s), ", nat_type);
+        }
+        if (nat_ip) {
+            ds_put_format(&ds, "%s (%s), ",
+                          is_snat ? "logical_ip" : "external_ip", nat_ip);
+        }
+        if (dgw_port) {
+            ds_put_format(&ds, "gateway_port (%s), ", dgw_port->name);
+        }
+        if (name) {
+            ds_put_format(&ds, "name (%s), ", name);
+        }
         if (match) {
-            ds_put_format(&ds, ", gateway_port (%s) and match (%s)",
-                          ctx->argv[4], match);
+            ds_put_format(&ds, "match (%s)", match);
         } else {
-            ds_put_format(&ds, " and gateway_port (%s)", ctx->argv[4]);
+            ds_chomp(&ds, ' ');
+            ds_chomp(&ds, ',');
         }
 
         ctx->error = xstrdup(ds_cstr_ro(&ds));
         ds_destroy(&ds);
     }
 
-cleanup:
     free(nat_ip);
 }
 
@@ -6140,6 +6182,7 @@ nbctl_pre_lr_nat_list(struct ctl_context *ctx)
     ovsdb_idl_add_column(ctx->idl, &nbrec_nat_col_logical_port);
     ovsdb_idl_add_column(ctx->idl, &nbrec_nat_col_gateway_port);
     ovsdb_idl_add_column(ctx->idl, &nbrec_nat_col_match);
+    ovsdb_idl_add_column(ctx->idl, &nbrec_nat_col_name);
 
     ovsdb_idl_add_column(ctx->idl, &nbrec_logical_router_port_col_name);
 }
@@ -6154,10 +6197,21 @@ nbctl_lr_nat_list(struct ctl_context *ctx)
         return;
     }
 
+#define TYPE_FMT "%-17.13s"
+#define GATEWAY_PORT_FMT "%-22.18s"
+#define MATCH_FMT "%-22.18s"
+#define EXTERNAL_IP_FMT "%-19.15s"
+#define EXTERNAL_PORT_FMT "%-17.13s"
+#define LOGICAL_IP_FMT "%-20.16s"
+#define NAME_FMT "%-21.17s"
+#define EXTERNAL_MAC_FMT "%-21.17s"
+#define FINAL_FMT "%s"
+
     struct smap lr_nats = SMAP_INITIALIZER(&lr_nats);
     for (size_t i = 0; i < lr->n_nat; i++) {
         const struct nbrec_nat *nat = lr->nat[i];
-        char *key = xasprintf("%-17.13s%-22.18s%-22.18s%-19.15s",
+        char *key = xasprintf(TYPE_FMT GATEWAY_PORT_FMT MATCH_FMT
+                              EXTERNAL_IP_FMT,
                               nat->type,
                               nat->gateway_port
                               ? nat->gateway_port->name
@@ -6166,13 +6220,21 @@ nbctl_lr_nat_list(struct ctl_context *ctx)
                               nat->external_ip);
         if (nat->external_mac && nat->logical_port) {
             smap_add_format(&lr_nats, key,
-                            "%-17.13s%-20.16s%-21.17s%s",
+                            EXTERNAL_PORT_FMT LOGICAL_IP_FMT NAME_FMT
+                            EXTERNAL_MAC_FMT FINAL_FMT,
                             nat->external_port_range,
                             nat->logical_ip,
+                            nat->name,
                             nat->external_mac,
                             nat->logical_port);
+        } else if (*nat->name) {
+            smap_add_format(&lr_nats, key, EXTERNAL_PORT_FMT LOGICAL_IP_FMT
+                            FINAL_FMT,
+                            nat->external_port_range,
+                            nat->logical_ip,
+                            nat->name);
         } else {
-            smap_add_format(&lr_nats, key, "%-17.13s%s",
+            smap_add_format(&lr_nats, key, EXTERNAL_PORT_FMT FINAL_FMT,
                             nat->external_port_range,
                             nat->logical_ip);
         }
@@ -6182,9 +6244,12 @@ nbctl_lr_nat_list(struct ctl_context *ctx)
     const struct smap_node **nodes = smap_sort(&lr_nats);
     if (nodes) {
         ds_put_format(&ctx->output,
-                "%-17.13s%-22.18s%-22.18s%-19.15s%-17.13s%-20.16s%-21.17s%s\n",
+                TYPE_FMT GATEWAY_PORT_FMT MATCH_FMT EXTERNAL_IP_FMT
+                EXTERNAL_PORT_FMT LOGICAL_IP_FMT NAME_FMT EXTERNAL_MAC_FMT
+                FINAL_FMT "\n",
                 "TYPE", "GATEWAY_PORT", "MATCH", "EXTERNAL_IP",
-                "EXTERNAL_PORT", "LOGICAL_IP", "EXTERNAL_MAC", "LOGICAL_PORT");
+                "EXTERNAL_PORT", "LOGICAL_IP", "NAME", "EXTERNAL_MAC",
+                "LOGICAL_PORT");
         for (size_t i = 0; i < smap_count(&lr_nats); i++) {
             const struct smap_node *node = nodes[i];
             ds_put_format(&ctx->output, "%-80.86s%s\n",
@@ -7477,7 +7542,12 @@ print_route(const struct nbrec_logical_router_static_route *route,
     }
 
     if (smap_get(&route->external_ids, "ic-learned-route")) {
-        ds_put_format(s, " (learned)");
+        const char *origin = smap_get(&route->options, "origin");
+        if (origin) {
+            ds_put_format(s, " (learned, %s)", origin);
+        } else {
+            ds_put_cstr(s, " (learned)");
+        }
     }
 
     if (ecmp) {
@@ -9499,11 +9569,11 @@ static const struct ctl_command_syntax nbctl_commands[] = {
       "ROUTER TYPE EXTERNAL_IP LOGICAL_IP"
       "[LOGICAL_PORT EXTERNAL_MAC] [EXTERNAL_PORT_RANGE]",
       nbctl_pre_lr_nat_add, nbctl_lr_nat_add,
-      NULL, "--may-exist,--stateless,--portrange,--add-route,"
+      NULL, "--name=,--may-exist,--stateless,--portrange,--add-route,"
       "--gateway-port=,--priority=,--match=", RW },
     { "lr-nat-del", 1, 4, "ROUTER [TYPE [IP] [GATEWAY_PORT]]",
       nbctl_pre_lr_nat_del, nbctl_lr_nat_del, NULL,
-      "--if-exists,--match=", RW },
+      "--if-exists,--match=,--name=", RW },
     { "lr-nat-list", 1, 1, "ROUTER", nbctl_pre_lr_nat_list,
       nbctl_lr_nat_list, NULL, "", RO },
     { "lr-nat-update-ext-ip", 4, 4, "ROUTER TYPE IP ADDRESS_SET",

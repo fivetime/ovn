@@ -56,6 +56,7 @@ Amir Aslan Aslani                  amiraslanaslani6@gmail.com
 Amit Bose                          bose@noironetworks.com
 Amitabha Biswas                    azbiswas@gmail.com
 Anand Kumar                        kumaranand@vmware.com
+Anas Mokhtari                      an.mokhtari@esi-sba.dz
 Andrea Kao                         eirinikos@gmail.com
 Andreas Karis                      akaris@redhat.com
 Andrew Evans
@@ -179,15 +180,18 @@ Gianluca Merlo                     gianluca.merlo@gmail.com
 Giuseppe Lettieri                  g.lettieri@iet.unipi.it
 Glen Gibb                          grg@stanford.edu
 Gongming Chen                      gmingchen@tencent.com
+Guillaume Boutry                   guillaume.boutry@canonical.com
 Guoshuai Li                        ligs@dtdream.com
 Guolin Yang                        gyang@vmware.com
 Guru Chaitanya Perakam             gperakam@Brocade.com
 Gurucharan Shetty                  guru@ovn.org
 Han Zhou                           hzhou@ovn.org
+Henry Barreto                      contato@henrybarreto.dev
 Henry Mai
 Hao Zheng
 Helmut Schaa                       helmut.schaa@googlemail.com
 Hiteshi Kalra                      hiteshi.kalra@tcs.com
+Howon Park                         hwpark@gabia.com
 Huanle Han                         hanxueluo@gmail.com
 Hui Kang                           kangh@us.ibm.com
 Hyong Youb Kim                     hyonkim@cisco.com
@@ -377,6 +381,7 @@ Róbert Mulik                       robert.mulik@ericsson.com
 Romain Lenglet                     romain.lenglet@berabera.info
 Roni Bar Yanai                     roniba@mellanox.com
 Rosemarie O'Riorden                rosemarie@redhat.com
+Ruairi Carroll                     rcarroll@crusoe.ai
 Russell Bryant                     russell@ovn.org
 RYAN D. MOATS                      rmoats@us.ibm.com
 Ryan Goulding                      rgouldin@redhat.com
@@ -405,6 +410,7 @@ Shu Shen                           shu.shen@radisys.com
 Simon Horman                       horms@ovn.org
 Sorin Vinturis                     svinturis@cloudbasesolutions.com
 Sragdhara Datta Chaudhuri          sragdha.chaudhu@nutanix.com
+Srikar Tati                        stati@crusoe.ai
 Steffen Gebert                     steffen.gebert@informatik.uni-wuerzburg.de
 Sten Spans                         sten@blinkenlights.nl
 Stephane A. Sezer                  sas@cd80.net
@@ -416,6 +422,7 @@ SUGYO Kazushi                      sugyo.org@gmail.com
 Surya Seetharaman                  suryaseetharaman.9@gmail.com
 Sven Haardiek                      sven.haardiek@uni-muenster.de
 Tadaaki Nagao                      nagao@stratosphere.co.jp
+Takao Yatagai                      tyatagai@crusoe.ai
 Tao Liu                            taoliu828@163.com
 Terry Wilson                       twilson@redhat.com
 Tetsuo NAKAGAWA                    nakagawa@mxc.nes.nec.co.jp

@@ -29,6 +29,7 @@
 #include "en-sampling-app.h"
 #include "en-group-ecmp-route.h"
 #include "en-datapath-sync.h"
+#include "en-route-policies.h"
 #include "lflow-mgr.h"
 
 #include "lib/inc-proc-eng.h"
@@ -90,7 +91,7 @@ lflow_get_input_data(struct engine_node *node,
     lflow_input->bfd_ports = &bfd_sync_data->bfd_ports;
     lflow_input->route_data = group_ecmp_route_data;
     lflow_input->route_tables = &routes_data->route_tables;
-    lflow_input->route_policies = &route_policies_data->route_policies;
+    lflow_input->dp_route_policies = &route_policies_data->dp_route_policies;
     lflow_input->igmp_groups = &multicat_igmp_data->igmp_groups;
     lflow_input->igmp_lflow_ref = multicat_igmp_data->lflow_ref;
     lflow_input->ic_learned_svc_monitors_map =
@@ -113,7 +114,8 @@ lflow_get_input_data(struct engine_node *node,
 }
 
 enum engine_node_state
-en_lflow_run(struct engine_node *node, void *data)
+en_lflow_run(const struct engine_context *eng_ctx OVS_UNUSED,
+             struct engine_node *node, void *data)
 {
     struct lflow_input lflow_input;
     lflow_get_input_data(node, &lflow_input);
@@ -130,8 +132,8 @@ en_lflow_run(struct engine_node *node, void *data)
 }
 
 enum engine_input_handler_result
-lflow_northd_handler(struct engine_node *node,
-                     void *data)
+lflow_northd_handler(const struct engine_context *eng_ctx OVS_UNUSED,
+                     struct engine_node *node, void *data)
 {
     struct northd_data *northd_data = engine_get_input_data("northd", node);
     if (!northd_has_tracked_data(&northd_data->trk_data)) {
@@ -166,7 +168,8 @@ lflow_northd_handler(struct engine_node *node,
 }
 
 enum engine_input_handler_result
-lflow_lr_stateful_handler(struct engine_node *node, void *data)
+lflow_lr_stateful_handler(const struct engine_context *eng_ctx OVS_UNUSED,
+                          struct engine_node *node, void *data)
 {
     struct ed_type_lr_stateful *lr_sful_data =
         engine_get_input_data("lr_stateful", node);
@@ -189,7 +192,8 @@ lflow_lr_stateful_handler(struct engine_node *node, void *data)
 }
 
 enum engine_input_handler_result
-lflow_ls_stateful_handler(struct engine_node *node, void *data)
+lflow_ls_stateful_handler(const struct engine_context *eng_ctx OVS_UNUSED,
+                          struct engine_node *node, void *data)
 {
     struct ed_type_ls_stateful *ls_sful_data =
         engine_get_input_data("ls_stateful", node);
@@ -211,7 +215,8 @@ lflow_ls_stateful_handler(struct engine_node *node, void *data)
 }
 
 enum engine_input_handler_result
-lflow_multicast_igmp_handler(struct engine_node *node, void *data)
+lflow_multicast_igmp_handler(const struct engine_context *eng_ctx OVS_UNUSED,
+                             struct engine_node *node, void *data)
 {
     struct multicast_igmp_data *mcast_igmp_data =
         engine_get_input_data("multicast_igmp", node);
@@ -236,8 +241,9 @@ lflow_multicast_igmp_handler(struct engine_node *node, void *data)
 }
 
 enum engine_input_handler_result
-lflow_group_ecmp_route_change_handler(struct engine_node *node,
-                                      void *data OVS_UNUSED)
+lflow_group_ecmp_route_change_handler(
+    const struct engine_context *eng_ctx OVS_UNUSED,
+    struct engine_node *node, void *data OVS_UNUSED)
 {
     struct group_ecmp_route_data *group_ecmp_route_data =
         engine_get_input_data("group_ecmp_route", node);
@@ -282,8 +288,9 @@ lflow_group_ecmp_route_change_handler(struct engine_node *node,
 }
 
 enum engine_input_handler_result
-lflow_ic_learned_svc_mons_handler(struct engine_node *node,
-                                  void *data)
+lflow_ic_learned_svc_mons_handler(
+    const struct engine_context *eng_ctx OVS_UNUSED,
+    struct engine_node *node, void *data)
 {
     struct ic_learned_svc_monitors_data *ic_learned_svc_monitors_data =
         engine_get_input_data("ic_learned_svcs", node);
@@ -310,6 +317,39 @@ lflow_ic_learned_svc_mons_handler(struct engine_node *node,
 
     hmapx_add(&lflow_data->trk_data.dirty_lflow_refs,
               ic_learned_svc_monitors_data->lflow_ref);
+
+    return EN_HANDLED_UPDATED;
+}
+
+enum engine_input_handler_result
+lflow_route_policies_handler(const struct engine_context *eng_ctx OVS_UNUSED,
+                             struct engine_node *node, void *data)
+{
+    struct route_policies_data *rp_data =
+        engine_get_input_data("route_policies", node);
+
+    if (!rp_data->trk.has_tracked) {
+        return EN_UNHANDLED;
+    }
+
+    if (!rp_data->trk.has_tracked_policies) {
+        /* en-route-policies computed incrementally, but there
+         * were no changes to any of the policies. Therefore,
+         * there is no need for en-lflow to take action.
+         */
+        return EN_HANDLED_UNCHANGED;
+    }
+
+    struct lflow_data *lflow_data = data;
+
+    struct lflow_input lflow_input;
+    lflow_get_input_data(node, &lflow_input);
+
+    if (!lflow_handle_route_policies_changes(
+            rp_data, &lflow_input, lflow_data->lflow_table,
+            &lflow_data->trk_data.dirty_lflow_refs)) {
+        return EN_UNHANDLED;
+    }
 
     return EN_HANDLED_UPDATED;
 }

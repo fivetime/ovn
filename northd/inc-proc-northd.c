@@ -51,12 +51,15 @@
 #include "en-datapath-logical-router.h"
 #include "en-datapath-logical-switch.h"
 #include "en-datapath-sync.h"
+#include "en-route-policies.h"
 #include "unixctl.h"
 #include "util.h"
 
 VLOG_DEFINE_THIS_MODULE(inc_proc_northd);
 
 static unixctl_cb_func chassis_features_list;
+
+static struct engine *engine;
 
 #define NB_NODES \
     NB_NODE(nb_global) \
@@ -179,9 +182,8 @@ static ENGINE_NODE(lb_data, CLEAR_TRACKED_DATA);
 static ENGINE_NODE(lr_nat, CLEAR_TRACKED_DATA);
 static ENGINE_NODE(lr_stateful, CLEAR_TRACKED_DATA);
 static ENGINE_NODE(ls_stateful, CLEAR_TRACKED_DATA);
-static ENGINE_NODE(route_policies);
+static ENGINE_NODE(route_policies, CLEAR_TRACKED_DATA);
 static ENGINE_NODE(routes, CLEAR_TRACKED_DATA);
-static ENGINE_NODE(bfd);
 static ENGINE_NODE(bfd_sync, SB_WRITE);
 static ENGINE_NODE(ecmp_nexthop, SB_WRITE);
 static ENGINE_NODE(multicast_igmp, SB_WRITE);
@@ -198,8 +200,9 @@ static ENGINE_NODE(datapath_synced_logical_router, CLEAR_TRACKED_DATA);
 static ENGINE_NODE(datapath_synced_logical_switch, CLEAR_TRACKED_DATA);
 static ENGINE_NODE(ic_learned_svc_monitors, SB_WRITE);
 
-void inc_proc_northd_init(struct ovsdb_idl_loop *nb,
-                          struct ovsdb_idl_loop *sb)
+struct engine *
+inc_proc_northd_init(struct ovsdb_idl_loop *nb,
+                     struct ovsdb_idl_loop *sb)
 {
     /* Define relationships between nodes where first argument is dependent
      * on the second argument */
@@ -329,21 +332,21 @@ void inc_proc_northd_init(struct ovsdb_idl_loop *nb,
     engine_add_input(&en_fdb_aging, &en_global_config,
                      node_global_config_handler);
 
-    engine_add_input(&en_bfd, &en_nb_bfd, NULL);
-    engine_add_input(&en_bfd, &en_sb_bfd, NULL);
+    engine_add_input(&en_route_policies, &en_datapath_synced_logical_router,
+                     route_policies_datapath_synced_logical_router_handler);
+    /* en_route_policies uses data from en_northd, but it makes the
+     * determination about whether to recompute based on synced logical
+     * routers.
+     */
+    engine_add_input(&en_route_policies, &en_northd, engine_noop_handler);
 
-    engine_add_input(&en_route_policies, &en_bfd, NULL);
-    engine_add_input(&en_route_policies, &en_northd,
-                     route_policies_northd_change_handler);
-
-    engine_add_input(&en_routes, &en_bfd, NULL);
     engine_add_input(&en_routes, &en_northd,
                      routes_northd_change_handler);
     engine_add_input(&en_routes, &en_nb_logical_router_static_route,
                      routes_static_route_change_handler);
 
-    engine_add_input(&en_bfd_sync, &en_bfd, NULL);
     engine_add_input(&en_bfd_sync, &en_nb_bfd, NULL);
+    engine_add_input(&en_bfd_sync, &en_sb_bfd, NULL);
     engine_add_input(&en_bfd_sync, &en_routes, bfd_sync_routes_change_handler);
     engine_add_input(&en_bfd_sync, &en_route_policies, NULL);
     engine_add_input(&en_bfd_sync, &en_northd, bfd_sync_northd_change_handler);
@@ -403,7 +406,8 @@ void inc_proc_northd_init(struct ovsdb_idl_loop *nb,
     engine_add_input(&en_lflow, &en_sync_meters, NULL);
     engine_add_input(&en_lflow, &en_sb_multicast_group, NULL);
     engine_add_input(&en_lflow, &en_bfd_sync, NULL);
-    engine_add_input(&en_lflow, &en_route_policies, NULL);
+    engine_add_input(&en_lflow, &en_route_policies,
+                     lflow_route_policies_handler);
     /* Route changes are propagated to en_lflow through the en_group_ecmp_route
      * input.  Any change to en_routes also triggers en_group_ecmp_route (via
      * group_ecmp_route_routes_change_handler), which then triggers en_lflow.
@@ -546,7 +550,7 @@ void inc_proc_northd_init(struct ovsdb_idl_loop *nb,
     struct ovsdb_idl_index *fdb_by_dp_key =
         ovsdb_idl_index_create1(sb->idl, &sbrec_fdb_col_dp_key);
 
-    engine_init(&en_northd_output, &engine_arg);
+    engine = engine_register("ovn-northd-i-p", &en_northd_output, &engine_arg);
 
     engine_ovsdb_node_add_index(&en_sb_chassis,
                                 "sbrec_chassis_by_name",
@@ -634,6 +638,7 @@ void inc_proc_northd_init(struct ovsdb_idl_loop *nb,
     unixctl_command_register("debug/chassis-features-list", "", 0, 0,
                              chassis_features_list,
                              &global_config->features);
+    return engine;
 }
 
 /* Returns true if the incremental processing ended up updating nodes. */
@@ -643,28 +648,27 @@ bool inc_proc_northd_run(struct ovsdb_idl_txn *ovnnb_txn,
     ovs_assert(ovnnb_txn && ovnsb_txn);
 
     int64_t start = time_msec();
-    engine_init_run();
+    engine_init_run(engine);
 
-    struct engine_context eng_ctx = {
+    const struct engine_context eng_ctx = {
         .ovnnb_idl_txn = ovnnb_txn,
         .ovnsb_idl_txn = ovnsb_txn,
     };
 
-    engine_set_context(&eng_ctx);
-    engine_run(true);
+    engine_run(engine, &eng_ctx, true);
 
-    if (!engine_has_run()) {
-        if (engine_need_run()) {
+    if (!engine_has_run(engine)) {
+        if (engine_need_run(engine, &eng_ctx)) {
             VLOG_DBG("engine did not run, force recompute next time.");
-            engine_set_force_recompute_immediate();
+            engine_set_force_recompute_immediate(engine);
         } else {
             VLOG_DBG("engine did not run, and it was not needed");
         }
-    } else if (engine_canceled()) {
+    } else if (engine_canceled(engine)) {
         VLOG_DBG("engine was canceled, force recompute next time.");
-        engine_set_force_recompute_immediate();
+        engine_set_force_recompute_immediate(engine);
     } else {
-        engine_clear_force_recompute();
+        engine_clear_force_recompute(engine);
     }
 
     int64_t now = time_msec();
@@ -672,19 +676,19 @@ bool inc_proc_northd_run(struct ovsdb_idl_txn *ovnnb_txn,
      * by "northd-backoff-interval-ms" interval. */
     ctx->next_run_ms = now + MIN(now - start, ctx->backoff_ms);
 
-    return engine_has_updated();
+    return engine_has_updated(engine);
 }
 
 void inc_proc_northd_cleanup(void)
 {
-    engine_cleanup();
-    engine_set_context(NULL);
+    engine_deregister(engine);
 }
 
 bool
 inc_proc_northd_can_run(struct northd_engine_context *ctx)
 {
-    if (engine_get_force_recompute() || time_msec() >= ctx->next_run_ms ||
+    if (engine_get_force_recompute(engine) ||
+        time_msec() >= ctx->next_run_ms ||
         ctx->nb_idl_duration_ms >= IDL_LOOP_MAX_DURATION_MS ||
         ctx->sb_idl_duration_ms >= IDL_LOOP_MAX_DURATION_MS) {
         return true;
@@ -713,6 +717,7 @@ chassis_features_list(struct unixctl_conn *conn, int argc OVS_UNUSED,
                   features->ct_label_flush ? "true" : "false");
     ds_put_format(&ds, "ct_state_save: %s\n",
                   features->ct_state_save ? "true" : "false");
+    ds_put_format(&ds, "reg32: %s\n", features->reg32 ? "true" : "false");
 
     unixctl_command_reply(conn, ds_cstr(&ds));
     ds_destroy(&ds);

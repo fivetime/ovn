@@ -1,5 +1,38 @@
 Post v26.09.0
 --------------
+   - Load balancer health checks can now use a port and a protocol
+     different from the backend's port and the load balancer's protocol.
+     They are set in the ip_port_mappings column in Load_Balancer table.
+     See the ovn-nb(5) man page for more information.
+   - The NAT table in the northbound database now contains a "name" column.
+     This is an optional column that can be set in order to assist with
+     identifying NATs more easily. The `ovn-nbctl lr-nat-add` command can take
+     an optional "--name" argument to set this name. The name is listed in
+     when running `ovn-nbctl lr-nat-list`, and the name can be used as a
+     key to delete a specific NAT when running `ovn-nbctl lr-nat-del`.
+   - ovn-nbctl lr-nat-del will now return non-zero and emit an error
+     whenever valid inputs are presented but no NATs are deleted. If
+     "--if-exists" is specified, then no error is returned and no error
+     message is emitted. The "--if-exists" option formerly applied only when
+     a type, IP, and gateway port were provided. Now "--if-exists" needs to be
+     specified when fewer arguments are provided in order to prevent the error
+     from being emitted.
+   - Incremental processing commands in ovn-appctl can select an engine
+     by name with --engine=NAME. Use inc-engine/list-engines to discover
+     names.
+   - Incremental processing stopwatches now use compact keys.
+     Use inc-engine/list-stopwatches to find the keys for show and reset.
+   - ovn-nbctl lr-policy-del, when not passed a --chain value, can now delete
+     matching policies with any chain value.
+   - ovn-nbctl lr-policy-del will now return non-zero and emit an error
+     message if a priority, match, or chain is provided as the input, but
+     no router policies are actually deleted. This message is suppressed
+     and ovn-nbctl will return 0 if "--if-exists" is supplied.
+   - Router policies that used the deprecated "nexthop" column used to
+     always be skipped and not applied. Now these router policies are
+     only skipped if their action is "reroute". Router policies of type
+     "allow", "drop", and "jump" will still be accepted, even if the
+     "nexthop" column is set on those policies.
    - Learn ARP sender hardware address (arp.sha) and IPv6 Neighbor
      Discovery link-layer addresses (nd.tll, nd.sll) into the FDB
      table in addition to eth.src.  This allows VRRP virtual MACs to
@@ -46,6 +79,19 @@ Post v26.09.0
        now creates the VRF on every member of the port's HA chassis group
        instead of only on the active one, so the routing daemon can bring
        up its session in the VRF before a failover.
+     * Add the "options:dynamic-routing-ecmp-selection-fields" option to
+       Logical Routers.  It selects the fields that ECMP groups of learned
+       routes hash on, the same as the "selection_fields" column of a
+       static route.
+     * Add the "other_config:dynamic-routing-fdb-ecmp-selection-fields"
+       option to Logical Switches.  It selects the fields that the
+       OpenFlow groups of multi-path EVPN FDB entries hash on, instead of
+       dp_hash.
+     * Learn routes whose next hop is described by a kernel nexthop object
+       referenced through a nexthop id (RTA_NH_ID) instead of being encoded
+       inline in the route.  Nexthop groups are expanded into one learned
+       route per group member, and the learned routes are updated when the
+       nexthop object they reference changes.
    - Removed OVN's ovs-bugtool plugin and helper scripts.
    - Removed ovn-sim utility scripts.
    - Removed ovn-docker utility scripts.
@@ -53,6 +99,36 @@ Post v26.09.0
      table at startup; it defers its kernel route updates until the initial
      dump of the advertised routes of the local route-exchange datapaths is
      complete.
+   - Documented the "replicated gateway" setup, in which several ovn-controller
+     instances share one chassis name and one anycast encapsulation IP
+     reachable over the underlay through ECMP, so that they appear to OVN as
+     a single chassis. See Documentation/topics/replicated-gateway.rst for the
+     requirements and the restrictions.
+   - A distributed router without a distributed gateway port now un-DNATs
+     the replies from the backends of its load balancers.  The CMS must make
+     sure that the replies re-enter the router on the chassis that load
+     balanced the request.  See ovn-nb(5).
+   - Drop OSX support, there will be no further testing of OVN build on OSX.
+   - Mirrors of type "lport" now mirror the traffic that is really present
+     on the logical port: "from-lport" traffic is mirrored in the first
+     ingress table, before port security, and "to-lport" traffic in the last
+     egress table, after port security.  Packets dropped by ingress port
+     security are now mirrored, while packets dropped by egress port
+     security are not mirrored anymore.
+   - "ovn-nbctl lr-route-list" now shows the origin of the routes learned
+     by ovn-ic, e.g. "(learned, connected)" or "(learned, static)".
+   - Added a new "options:fail_open" key to the Load_Balancer_Health_Check
+     table.  If set to true and all the backends of the VIP are detected as
+     down, traffic is load balanced across all of them instead of being
+     dropped or rejected.  As soon as at least one backend is online again,
+     only the online backends are used.
+   - Logical_Router_Policy priorities now must be configured with a minimum
+     value of 1 instead of 0. This is to prevent a potential ambiguity with
+     default flows installed by OVN. The northbound database schema still
+     allows for logical router policies to be created with priority 0, but
+     these will trigger a warning in ovn-northd and will be ignored.
+     ovn-nbctl lr-policy-add will not allow policies with priority 0 to be
+     added.
 
 OVN v26.09.0 - xxx xx xxxx
 --------------------------
