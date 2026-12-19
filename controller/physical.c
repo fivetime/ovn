@@ -2501,11 +2501,17 @@ consider_port_binding(const struct physical_ctx *ctx,
             put_load(1, MFF_LOG_FLAGS, MLF_LOCALPORT_BIT, 1, ofpacts_p);
         }
 
-        /* Resubmit to first logical ingress pipeline table. */
-        put_resubmit(OFTABLE_LOG_INGRESS_PIPELINE, ofpacts_p);
-        ofctrl_add_flow(flow_table, OFTABLE_PHY_TO_LOG,
-                        tag ? 150 : 100, binding->header_.uuid.parts[0],
-                        &match, ofpacts_p, &binding->header_.uuid);
+        /* Resubmit to first logical ingress pipeline table.
+         *
+         * A mirror port only delivers packets to its target port, it shares
+         * the ofport with it.  Packets that arrive from that ofport belong to
+         * the target port, that has its own flow with the same match. */
+        if (type != LP_MIRROR) {
+            put_resubmit(OFTABLE_LOG_INGRESS_PIPELINE, ofpacts_p);
+            ofctrl_add_flow(flow_table, OFTABLE_PHY_TO_LOG,
+                            tag ? 150 : 100, binding->header_.uuid.parts[0],
+                            &match, ofpacts_p, &binding->header_.uuid);
+        }
 
         if (!tag && (type == LP_LOCALNET || type == LP_L2GATEWAY)) {
 
