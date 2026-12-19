@@ -19812,6 +19812,123 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD([
+AT_SETUP([Mirror - lport: traffic sent by the target port])
+CHECK_SCAPY
+ovn_start
+
+# The source ports of the mirrors are in ls1 and ls3, and the target ports are
+# in hv2.  ls1 is not local to hv2, ls3 has its ports in hv2.
+check ovn-nbctl ls-add ls1
+check ovn-nbctl ls-add ls3
+for i in 1 2 3 4; do
+    check ovn-nbctl lsp-add ls1 ls1-lp$i \
+        -- lsp-set-addresses ls1-lp$i "f0:00:00:00:01:0$i 192.168.1.$i"
+done
+for i in 5 6 7 8; do
+    check ovn-nbctl lsp-add ls3 ls3-lp$i \
+        -- lsp-set-addresses ls3-lp$i "f0:00:00:00:03:0$i 192.168.3.$i"
+done
+
+# Use several target ports, as the flow that wins when two of them have the
+# same match depends on the order the port bindings are processed.
+check ovn-nbctl ls-add ls2
+for i in 1 2 3 4 5 6 7 8 9; do
+    check ovn-nbctl lsp-add ls2 ls2-lp$i \
+        -- lsp-set-addresses ls2-lp$i "f0:00:00:00:02:0$i 172.16.1.$i"
+done
+
+net_add n1
+for i in 1 2; do
+    sim_add hv$i
+    as hv$i
+    check ovs-vsctl add-br br-phys
+    ovn_attach n1 br-phys 192.168.0.$i
+done
+
+add_vif() {
+    as $1 check ovs-vsctl -- add-port br-int $2 \
+        -- set interface $2 external-ids:iface-id=$2 \
+        options:tx_pcap=$1/$2-tx.pcap options:rxq_pcap=$1/$2-rx.pcap
+}
+add_vif hv1 ls2-lp9
+for i in 1 2 3 4; do
+    add_vif hv1 ls1-lp$i
+done
+for i in 5 6 7 8; do
+    add_vif hv2 ls3-lp$i
+done
+for i in 1 2 3 4 5 6 7 8; do
+    add_vif hv2 ls2-lp$i
+done
+
+OVN_POPULATE_ARP
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+hv2_uuid=$(fetch_column sb:Chassis _uuid name=hv2)
+for i in 1 2 3 4 5 6 7 8; do
+    src=ls1
+    test $i -gt 4 && src=ls3
+    check ovn-nbctl mirror-add mirror$i lport from-lport ls2-lp$i
+    check ovn-nbctl lsp-attach-mirror $src-lp$i mirror$i
+    wait_column "$hv2_uuid" sb:Port_Binding chassis \
+        logical_port=mp-$src-ls2-lp$i
+done
+check ovn-nbctl --wait=hv sync
+
+# $1: source MAC, $2: destination MAC, $3: source IP, $4: destination IP.
+udp_pkt() {
+    fmt_pkt "Ether(dst='$2', src='$1')/IP(src='$3', dst='$4')/ \
+             UDP(sport=53, dport=4369)"
+}
+
+check_traffic() {
+    AS_BOX([$1: the target ports keep their own inport])
+    for i in 1 2 3 4 5 6 7 8; do
+        ofport=$(as hv2 ovs-vsctl get interface ls2-lp$i ofport)
+        cookie=$(fetch_column sb:Port_Binding _uuid logical_port=ls2-lp$i \
+                 | cut -d- -f1 | sed 's/^0*//')
+        as hv2 ovs-ofctl dump-flows br-int \
+            table=OFTABLE_PHY_TO_LOG,in_port=$ofport > flows
+        AT_CHECK([grep -c "priority=100" flows], [0], [1
+])
+        AT_CHECK([grep "priority=100" flows | grep -q "cookie=0x$cookie,"])
+    done
+
+    AS_BOX([$1: the packets sent by the target ports arrive])
+    for i in 1 2 3 4 5 6 7 8; do
+        packet=$(udp_pkt f0:00:00:00:02:0$i f0:00:00:00:02:09 \
+                         172.16.1.$i 172.16.1.9)
+        check as hv2 ovs-appctl netdev-dummy/receive ls2-lp$i $packet
+        echo $packet >> expected-lp9
+    done
+    OVN_CHECK_PACKETS([hv1/ls2-lp9-tx.pcap], [expected-lp9])
+
+    AS_BOX([$1: the target ports receive the mirrored packets])
+    for i in 1 2 3 4 5 6 7 8; do
+        hv=hv1 ls=1
+        test $i -gt 4 && hv=hv2 ls=3
+        packet=$(udp_pkt f0:00:00:00:0$ls:0$i f0:00:00:00:0$ls:09 \
+                         192.168.$ls.$i 192.168.$ls.9)
+        check as $hv ovs-appctl netdev-dummy/receive ls$ls-lp$i $packet
+        echo $packet >> expected-lp$i
+    done
+    for i in 1 2 3 4 5 6 7 8; do
+        OVN_CHECK_PACKETS([hv2/ls2-lp$i-tx.pcap], [expected-lp$i])
+    done
+}
+
+check_traffic "incremental processing"
+
+check as hv2 ovn-appctl -t ovn-controller inc-engine/recompute
+check ovn-nbctl --wait=hv sync
+check_traffic "full recompute"
+
+OVN_CLEANUP([hv1], [hv2])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
 AT_SETUP([Mirror - lport: 2 HVs, 2 LS, 1 lport/LS, 2 peer LRs])
 ovn_start
 
