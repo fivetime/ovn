@@ -321,6 +321,11 @@ update_sb_monitors(struct ovsdb_idl *ovnsb_idl,
      * chassis */
     sbrec_port_binding_add_clause_type(&pb, OVSDB_F_EQ, "chassisredirect");
     sbrec_port_binding_add_clause_type(&pb, OVSDB_F_EQ, "external");
+    /* Mirror ports are in the datapath of the mirrored port, that may not be
+     * local to the chassis of the target port, the one that must claim them.
+     * Monitor all of them; we don't expect a lot of them in the SB
+     * database. */
+    sbrec_port_binding_add_clause_type(&pb, OVSDB_F_EQ, "mirror");
     if (chassis) {
         /* This should be mostly redundant with the other clauses for port
          * bindings, but it allows us to catch any ports that are assigned to
