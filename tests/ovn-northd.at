@@ -1521,6 +1521,34 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([Stateless NAT gateway redirect with external IP sets])
+AT_KEYWORDS([nat])
+ovn_start
+
+check ovn-sbctl chassis-add gw geneve 127.0.0.1
+check ovn-nbctl lr-add lr -- ls-add ext \
+  -- lrp-add lr lrp-ext 02:00:00:00:00:01 192.0.2.1/24 \
+  -- lsp-add-router-port ext ext-lr lrp-ext \
+  -- lrp-set-gateway-chassis lrp-ext gw
+
+check_uuid ovn-nbctl create Address_Set name=allowed addresses=203.0.113.1
+check_uuid ovn-nbctl create Address_Set name=exempted addresses=203.0.113.2
+check ovn-nbctl --stateless lr-nat-add lr dnat_and_snat 192.0.2.2 10.0.0.2
+check ovn-nbctl --stateless lr-nat-add lr dnat_and_snat 192.0.2.3 10.0.0.3
+check ovn-nbctl lr-nat-update-ext-ip lr dnat_and_snat 192.0.2.2 allowed
+check ovn-nbctl --wait=sb --is-exempted lr-nat-update-ext-ip \
+  lr dnat_and_snat 192.0.2.3 exempted
+
+AT_CHECK([ovn-sbctl lflow-list lr | grep 'lr_in_gw_redirect.*priority=75 ' | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_gw_redirect  ), priority=75   , match=(outport == "lrp-ext" && ip4.src == $allowed), action=(outport = "cr-lrp-ext"; next;)
+  table=??(lr_in_gw_redirect  ), priority=75   , match=(outport == "lrp-ext" && ip4.src == $exempted), action=(drop;)
+])
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
 AT_SETUP([check Load balancer health check and Service Monitor sync])
 ovn_start
 check ovn-nbctl lb-add lb1 10.0.0.10:80 10.0.0.3:80,20.0.0.3:80
@@ -3871,6 +3899,89 @@ AT_CHECK_UNQUOTED([ovn-sbctl --bare --columns _uuid,datapaths find Logical_DP_Gr
                     | grep -A1 $lr_dpg_uuid | tail -1 | tr ' ' '\n' | sort], [0], [dnl
 $(cat lr_sb_uuids | sort)
 ])
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV_PARALLELIZATION([
+AT_SETUP([Logical flow datapath groups for port keys])
+ovn_start
+
+dnl Align port keys and addresses by role across the two topologies.
+for i in 1 2; do
+    check ovn-nbctl lr-add lr$i \
+        -- ls-add left$i \
+        -- ls-add right$i \
+        -- lrp-add lr$i lr$i-left 00:00:00:00:01:01 192.0.2.1/24 \
+        -- set Logical_Router_Port lr$i-left options:requested-tnl-key=50 \
+        -- lrp-add lr$i lr$i-right 00:00:00:00:02:01 198.51.100.1/24 \
+        -- set Logical_Router_Port lr$i-right options:requested-tnl-key=60 \
+        -- lsp-add-router-port left$i left$i-lr lr$i-left \
+        -- set Logical_Switch_Port left$i-lr options:requested-tnl-key=10 \
+        -- lsp-add-router-port right$i right$i-lr lr$i-right \
+        -- set Logical_Switch_Port right$i-lr options:requested-tnl-key=30 \
+        -- lsp-add left$i left$i-host \
+        -- set Logical_Switch_Port left$i-host enabled=false \
+            options:requested-tnl-key=20 \
+        -- lsp-add right$i right$i-host \
+        -- lsp-set-addresses right$i-host "00:00:00:00:02:02 198.51.100.2" \
+        -- set Logical_Switch_Port right$i-host options:requested-tnl-key=40
+done
+check ovn-nbctl --wait=sb sync
+
+for i in 1 2; do
+    check_column 20 Port_Binding tunnel_key logical_port=left$i-host
+    check_column 40 Port_Binding tunnel_key logical_port=right$i-host
+    check_column 50 Port_Binding tunnel_key logical_port=lr$i-left
+done
+
+for dp in left lr right; do
+    dp1=$(fetch_column Datapath_Binding _uuid external_ids:name="$dp"1)
+    dp2=$(fetch_column Datapath_Binding _uuid external_ids:name="$dp"2)
+    check test -n "$dp1"
+    check test -n "$dp2"
+    printf '%s\n' "$dp1" "$dp2" | sort > "$dp-dps"
+done
+
+check_row_count Logical_Flow 1 external_ids:stage-name=ls_in_check_port_sec \
+    priority=100 'match="__inport == 20"'
+group=$(fetch_column Logical_Flow logical_dp_group \
+    external_ids:stage-name=ls_in_check_port_sec priority=100 \
+    'match="__inport == 20"' tags:inport_key=20)
+AT_CHECK([ovn-sbctl --bare --columns=datapaths list Logical_DP_Group "$group" | \
+    tr ' ' '\n' | sort | diff -u left-dps -])
+
+check_row_count Logical_Flow 1 external_ids:stage-name=ls_in_l2_unknown \
+    priority=50 'match="__outport == 20"'
+group=$(fetch_column Logical_Flow logical_dp_group \
+    external_ids:stage-name=ls_in_l2_unknown priority=50 \
+    'match="__outport == 20"' tags:outport_key=20)
+AT_CHECK([ovn-sbctl --bare --columns=datapaths list Logical_DP_Group "$group" | \
+    tr ' ' '\n' | sort | diff -u left-dps -])
+
+ttl_match='__inport == 50 && ip4 && ip4.src == 192.0.2.0/24'
+ttl_match="$ttl_match && ip.ttl == {0, 1} && !ip.later_frag"
+check_row_count Logical_Flow 1 external_ids:stage-name=lr_in_ip_input \
+    priority=31 "match=\"$ttl_match\""
+flow=$(fetch_column Logical_Flow _uuid external_ids:stage-name=lr_in_ip_input \
+    priority=31 "match=\"$ttl_match\"" tags:inport_key=50 \
+    tags:outport_set_key=50)
+AT_CHECK([ovn-sbctl get Logical_Flow "$flow" actions | \
+    grep -qF '__outport = 50;'])
+group=$(ovn-sbctl get Logical_Flow "$flow" logical_dp_group)
+AT_CHECK([ovn-sbctl --bare --columns=datapaths list Logical_DP_Group "$group" | \
+    tr ' ' '\n' | sort | diff -u lr-dps -])
+
+check_row_count Logical_Flow 1 external_ids:stage-name=ls_in_l2_lkup \
+    priority=50 'match="eth.dst == 00:00:00:00:02:02"' \
+    'actions="__outport = 40; output;"'
+group=$(fetch_column Logical_Flow logical_dp_group \
+    external_ids:stage-name=ls_in_l2_lkup priority=50 \
+    'match="eth.dst == 00:00:00:00:02:02"' \
+    'actions="__outport = 40; output;"' tags:outport_set_key=40)
+AT_CHECK([ovn-sbctl --bare --columns=datapaths list Logical_DP_Group "$group" | \
+    tr ' ' '\n' | sort | diff -u right-dps -])
 
 OVN_CLEANUP_NORTHD
 AT_CLEANUP
@@ -7876,15 +7987,22 @@ check ovn-nbctl lsp-add sw0 lsp0 \
     -- lsp-set-port-security lsp0 "00:00:00:00:ff:01 1.2.3.4"
 
 check ovn-nbctl --wait=sb sync
-AT_CHECK([ovn-sbctl --columns=tags list logical_flow | grep lsp0 -c], [0], [dnl
-1
-])
+lsp0_key=$(fetch_column Port_Binding tunnel_key logical_port=lsp0)
+check_row_count Logical_Flow 1 tags:inport_key="$lsp0_key"
 
 check ovn-nbctl set logical_switch_port lsp0 enabled=false
 check ovn-nbctl --wait=sb sync
-AT_CHECK([ovn-sbctl --columns=tags list logical_flow | grep lsp0 -c], [0], [dnl
-3
-])
+check_row_count Logical_Flow 2 tags:inport_key="$lsp0_key"
+check_row_count Logical_Flow 1 external_ids:stage-name=ls_in_l2_unknown \
+    tags:outport_key="$lsp0_key"
+check_row_count Logical_Flow 1 tags:inport_key="$lsp0_key" \
+    "match=\"__inport == $lsp0_key\""
+
+dnl A real input port named "none" uses its assigned key.
+check ovn-nbctl --wait=sb lsp-add sw0 none -- set Logical_Switch_Port none \
+    enabled=false options:requested-tnl-key=98
+check_column 98 Port_Binding tunnel_key logical_port=none
+check_row_count Logical_Flow 1 tags:inport_key=98 'match="__inport == 98"'
 
 OVN_CLEANUP_NORTHD
 AT_CLEANUP
